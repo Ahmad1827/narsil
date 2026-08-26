@@ -1,10 +1,11 @@
+import sys
 from pathlib import Path
-from typing import List
-from PyQt6.QtCore import Qt, QUrl, pyqtSignal
+from typing import List, Optional
+from PyQt6.QtCore import Qt, QUrl, QTime, QTimer, pyqtSignal, QPoint
+from PyQt6.QtGui import QAction, QColor, QFont, QKeySequence, QShortcut, QMouseEvent, QPainter, QLinearGradient, QPen
 from PyQt6.QtWidgets import (
-    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QListWidget, QListWidgetItem, QPushButton, QSlider, QLabel,
-    QFileDialog, QMessageBox, QSplitter
+    QMainWindow, QWidget, QVBoxLayout, QLabel,
+    QFileDialog, QMessageBox, QMenu, QGraphicsDropShadowEffect
 )
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PyQt6.QtMultimediaWidgets import QVideoWidget
@@ -12,227 +13,365 @@ from PyQt6.QtMultimediaWidgets import QVideoWidget
 from src.models import VideoClip
 from src.engine import VideoEngine
 
-class DropListWidget(QListWidget):
-    files_dropped = pyqtSignal(list)
 
+NAUTICAL_STYLESHEET = """
+QMainWindow {
+    background-color: #050d18;
+}
+
+QMenu {
+    background-color: #0b1a2e;
+    color: #e0f2fe;
+    border: 1px solid #144272;
+    border-radius: 6px;
+    padding: 6px 0px;
+    font-family: 'Segoe UI', sans-serif;
+    font-size: 13px;
+}
+
+QMenu::item {
+    padding: 7px 24px 7px 20px;
+    margin: 1px 4px;
+    border-radius: 4px;
+}
+
+QMenu::item:selected {
+    background-color: #1b4965;
+    color: #64dfdf;
+}
+
+QMenu::separator {
+    height: 1px;
+    background-color: #144272;
+    margin: 5px 8px;
+}
+"""
+
+
+class OceanicFrame(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.zen_mode = False
+
+    def set_zen_mode(self, enabled: bool):
+        self.zen_mode = enabled
+        self.update()
+
+    def paintEvent(self, event):
+        if self.zen_mode:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        rect = self.rect().adjusted(1, 1, -1, -1)
+        
+        grad = QLinearGradient(0, 0, self.width(), self.height())
+        grad.setColorAt(0.0, QColor("#144272"))
+        grad.setColorAt(0.5, QColor("#0a2647"))
+        grad.setColorAt(1.0, QColor("#205295"))
+        
+        pen = QPen(grad, 3)
+        painter.setPen(pen)
+        painter.drawRoundedRect(rect, 10, 10)
+
+        inner_rect = rect.adjusted(4, 4, -4, -4)
+        inner_pen = QPen(QColor(100, 223, 223, 60), 1)
+        painter.setPen(inner_pen)
+        painter.drawRoundedRect(inner_rect, 7, 7)
+
+
+class VideoSurface(QVideoWidget):
+    double_clicked = pyqtSignal()
+    clicked = pyqtSignal()
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.double_clicked.emit()
+            event.accept()
+        else:
+            super().mouseDoubleClickEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+
+class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
+        self.setWindowTitle("Narsil")
+        self.resize(1024, 600)
         self.setAcceptDrops(True)
-        self.setDragDropMode(QListWidget.DragDropMode.InternalMove)
+        self.setStyleSheet(NAUTICAL_STYLESHEET)
+
+        self.clips: List[VideoClip] = []
+        self.current_idx = -1
+        self.is_zen = False
+
+        self.player = QMediaPlayer()
+        self.audio = QAudioOutput()
+        self.player.setAudioOutput(self.audio)
+
+        self._build_ui()
+        self._setup_shortcuts()
+        self._bind_events()
+
+    def _build_ui(self):
+        self.frame_container = OceanicFrame(self)
+        self.frame_layout = QVBoxLayout(self.frame_container)
+        self.frame_layout.setContentsMargins(10, 10, 10, 10)
+
+        self.video_widget = VideoSurface(self)
+        self.player.setVideoOutput(self.video_widget)
+        self.frame_layout.addWidget(self.video_widget)
+
+        self.hud = QLabel(self.video_widget)
+        self.hud.setStyleSheet("""
+            background-color: rgba(5, 13, 24, 0.78);
+            color: #64dfdf;
+            border: 1px solid rgba(100, 223, 223, 0.35);
+            border-radius: 5px;
+            padding: 6px 12px;
+            font-size: 12px;
+            font-weight: 500;
+        """)
+        self.hud.setText("Trage fisiere video aici")
+        self.hud.move(18, 18)
+        self.hud.show()
+
+        self.hud_timer = QTimer(self)
+        self.hud_timer.setSingleShot(True)
+        self.hud_timer.timeout.connect(self._fade_hud)
+
+        self.setCentralWidget(self.frame_container)
+
+    def _setup_shortcuts(self):
+        QShortcut(QKeySequence(Qt.Key.Key_Space), self, self._toggle_playback)
+        QShortcut(QKeySequence("I"), self, self._set_in_point)
+        QShortcut(QKeySequence("O"), self, self._set_out_point)
+        QShortcut(QKeySequence("R"), self, self._reset_cut)
+        QShortcut(QKeySequence("N"), self, self._next_clip)
+        QShortcut(QKeySequence("P"), self, self._prev_clip)
+        QShortcut(QKeySequence("Ctrl+E"), self, self._export)
+        QShortcut(QKeySequence("F"), self, self._toggle_zen_mode)
+
+    def _bind_events(self):
+        self.video_widget.double_clicked.connect(self._toggle_zen_mode)
+        self.video_widget.clicked.connect(self._toggle_playback)
+        self.player.durationChanged.connect(self._on_duration_changed)
+        self.player.positionChanged.connect(self._on_position_changed)
 
     def dragEnterEvent(self, event):
-        if event.mimeData().hasUrls() or event.source() == self:
+        if event.mimeData().hasUrls():
             event.acceptProposedAction()
 
     def dragMoveEvent(self, event):
         event.acceptProposedAction()
 
     def dropEvent(self, event):
-        if event.mimeData().hasUrls():
-            paths = [
-                u.toLocalFile() for u in event.mimeData().urls()
-                if u.toLocalFile().lower().endswith(('.mp4', '.mkv', '.avi', '.mov', '.webm'))
-            ]
-            if paths:
-                self.files_dropped.emit(paths)
-            event.acceptProposedAction()
-        else:
-            super().dropEvent(event)
-
-class MainWindow(QMainWindow):
-    def __init__(self):
-        super().__init__()
-        self.setWindowTitle("Video Stitcher & Cutter")
-        self.resize(1000, 650)
-
-        self.clips: List[VideoClip] = []
-        self.current_clip_index = -1
-
-        self.player = QMediaPlayer()
-        self.audio_output = QAudioOutput()
-        self.player.setAudioOutput(self.audio_output)
-        
-        self.video_widget = QVideoWidget()
-        self.player.setVideoOutput(self.video_widget)
-
-        self._build_ui()
-        self._bind_events()
-
-    def _build_ui(self):
-        main_layout = QHBoxLayout()
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-
-        left_container = QWidget()
-        left_layout = QVBoxLayout(left_container)
-        
-        self.list_widget = DropListWidget()
-        left_layout.addWidget(QLabel("Lista Clipuri (Drag & Drop / Reordonare):"))
-        left_layout.addWidget(self.list_widget)
-
-        btn_remove = QPushButton("Sterge Clip")
-        btn_remove.clicked.connect(self._remove_selected_clip)
-        left_layout.addWidget(btn_remove)
-
-        self.btn_export = QPushButton("Exporta Video Final")
-        self.btn_export.clicked.connect(self._export)
-        left_layout.addWidget(self.btn_export)
-
-        right_container = QWidget()
-        right_layout = QVBoxLayout(right_container)
-        right_layout.addWidget(self.video_widget, stretch=5)
-
-        controls_layout = QHBoxLayout()
-        self.btn_play = QPushButton("Play")
-        self.slider = QSlider(Qt.Orientation.Horizontal)
-        self.lbl_time = QLabel("00:00 / 00:00")
-        
-        controls_layout.addWidget(self.btn_play)
-        controls_layout.addWidget(self.slider)
-        controls_layout.addWidget(self.lbl_time)
-        right_layout.addLayout(controls_layout)
-
-        cut_layout = QHBoxLayout()
-        self.btn_set_in = QPushButton("Set Start (Cut In)")
-        self.btn_set_out = QPushButton("Set End (Cut Out)")
-        self.btn_reset_cut = QPushButton("Reseteaza Puncte")
-        
-        cut_layout.addWidget(self.btn_set_in)
-        cut_layout.addWidget(self.btn_set_out)
-        cut_layout.addWidget(self.btn_reset_cut)
-        right_layout.addLayout(cut_layout)
-
-        splitter.addWidget(left_container)
-        splitter.addWidget(right_container)
-        splitter.setSizes([320, 680])
-
-        main_layout.addWidget(splitter)
-        central_widget = QWidget()
-        central_widget.setLayout(main_layout)
-        self.setCentralWidget(central_widget)
-
-    def _bind_events(self):
-        self.list_widget.files_dropped.connect(self._add_files)
-        self.list_widget.currentRowChanged.connect(self._on_clip_selected)
-        self.btn_play.clicked.connect(self._toggle_playback)
-        self.slider.sliderMoved.connect(self._set_position)
-        self.player.positionChanged.connect(self._on_position_changed)
-        self.player.durationChanged.connect(self._on_duration_changed)
-
-        self.btn_set_in.clicked.connect(self._set_in_point)
-        self.btn_set_out.clicked.connect(self._set_out_point)
-        self.btn_reset_cut.clicked.connect(self._reset_cut_points)
-
-    def _add_files(self, paths):
-        for p in paths:
-            clip = VideoClip(p)
-            self.clips.append(clip)
-            item = QListWidgetItem(clip.display_name())
-            self.list_widget.addItem(item)
-
-        if self.current_clip_index == -1 and self.clips:
-            self.list_widget.setCurrentRow(0)
-
-    def _remove_selected_clip(self):
-        row = self.list_widget.currentRow()
-        if row >= 0:
-            self.player.stop()
-            self.clips.pop(row)
-            self.list_widget.takeItem(row)
-            if not self.clips:
-                self.current_clip_index = -1
-                self.slider.setValue(0)
-                self.lbl_time.setText("00:00 / 00:00")
-
-    def _on_clip_selected(self, row):
-        if row < 0 or row >= len(self.clips):
+        valid_exts = ('.mp4', '.mkv', '.avi', '.mov', '.webm', '.m4v')
+        new_paths = [
+            u.toLocalFile() for u in event.mimeData().urls()
+            if u.toLocalFile().lower().endswith(valid_exts)
+        ]
+        if not new_paths:
             return
-        self.current_clip_index = row
-        clip = self.clips[row]
-        self.player.setSource(QUrl.fromLocalFile(clip.path))
-        self.player.play()
-        self.btn_play.setText("Pause")
+
+        first_load = len(self.clips) == 0
+        for p in new_paths:
+            self.clips.append(VideoClip(p))
+
+        if first_load:
+            self.current_idx = 0
+            self._load_current_clip()
+        
+        self._show_hud(f"Adaugat {len(new_paths)} clipuri | Total: {len(self.clips)}")
+        event.acceptProposedAction()
+
+    def contextMenuEvent(self, event):
+        menu = QMenu(self)
+
+        is_playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        act_play = menu.addAction("Pauză" if is_playing else "Redare")
+        act_play.setShortcut("Space")
+        act_play.triggered.connect(self._toggle_playback)
+
+        menu.addSeparator()
+
+        act_in = menu.addAction("Setează Start (Cut In)")
+        act_in.setShortcut("I")
+        act_in.triggered.connect(self._set_in_point)
+
+        act_out = menu.addAction("Setează Sfârșit (Cut Out)")
+        act_out.setShortcut("O")
+        act_out.triggered.connect(self._set_out_point)
+
+        act_reset = menu.addAction("Resetează Tăietura")
+        act_reset.setShortcut("R")
+        act_reset.triggered.connect(self._reset_cut)
+
+        menu.addSeparator()
+
+        act_prev = menu.addAction("Clipul Anterior")
+        act_prev.setShortcut("P")
+        act_prev.triggered.connect(self._prev_clip)
+
+        act_next = menu.addAction("Clipul Următor")
+        act_next.setShortcut("N")
+        act_next.triggered.connect(self._next_clip)
+
+        act_del = menu.addAction("Elimină Clipul Curent")
+        act_del.triggered.connect(self._remove_current_clip)
+
+        menu.addSeparator()
+
+        act_export = menu.addAction("Exportă Video...")
+        act_export.setShortcut("Ctrl+E")
+        act_export.triggered.connect(self._export)
+
+        act_zen = menu.addAction("Ieși din Zen Mode" if self.is_zen else "Zen Mode (Fără Ramă)")
+        act_zen.setShortcut("F")
+        act_zen.triggered.connect(self._toggle_zen_mode)
+
+        menu.exec(event.globalPos())
+
+    def _toggle_zen_mode(self):
+        self.is_zen = not self.is_zen
+        if self.is_zen:
+            self.frame_layout.setContentsMargins(0, 0, 0, 0)
+            self.frame_container.set_zen_mode(True)
+            self._show_hud("Zen Mode Activat (Dublu-click pentru restaurare)")
+        else:
+            self.frame_layout.setContentsMargins(10, 10, 10, 10)
+            self.frame_container.set_zen_mode(False)
+            self._show_hud("Mod Standard")
+
+    def _load_current_clip(self):
+        if 0 <= self.current_idx < len(self.clips):
+            clip = self.clips[self.current_idx]
+            self.player.setSource(QUrl.fromLocalFile(clip.path))
+            self.player.play()
+            self._update_status_hud()
 
     def _toggle_playback(self):
+        if not self.clips:
+            return
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
             self.player.pause()
-            self.btn_play.setText("Play")
+            self._show_hud("Pauză")
         else:
             self.player.play()
-            self.btn_play.setText("Pause")
+            self._show_hud("Redare")
 
-    def _set_position(self, pos):
-        self.player.setPosition(pos)
+    def _next_clip(self):
+        if self.current_idx + 1 < len(self.clips):
+            self.current_idx += 1
+            self._load_current_clip()
+        else:
+            self._show_hud("Ai ajuns la ultimul clip")
 
-    def _on_position_changed(self, pos):
-        if not self.slider.isSliderDown():
-            self.slider.setValue(pos)
-        self._update_time_label(pos, self.player.duration())
+    def _prev_clip(self):
+        if self.current_idx > 0:
+            self.current_idx -= 1
+            self._load_current_clip()
+        else:
+            self._show_hud("Ești la primul clip")
+
+    def _remove_current_clip(self):
+        if 0 <= self.current_idx < len(self.clips):
+            self.clips.pop(self.current_idx)
+            if self.current_idx >= len(self.clips):
+                self.current_idx = len(self.clips) - 1
+            if self.current_idx >= 0:
+                self._load_current_clip()
+            else:
+                self.player.stop()
+                self._show_hud("Niciun clip în listă")
+
+    def _set_in_point(self):
+        if 0 <= self.current_idx < len(self.clips):
+            pos = self.player.position()
+            clip = self.clips[self.current_idx]
+            if pos < clip.end_ms:
+                clip.start_ms = pos
+                self._update_status_hud()
+
+    def _set_out_point(self):
+        if 0 <= self.current_idx < len(self.clips):
+            pos = self.player.position()
+            clip = self.clips[self.current_idx]
+            if pos > clip.start_ms:
+                clip.end_ms = pos
+                self._update_status_hud()
+
+    def _reset_cut(self):
+        if 0 <= self.current_idx < len(self.clips):
+            clip = self.clips[self.current_idx]
+            clip.start_ms = 0
+            clip.end_ms = clip.duration_ms
+            self._update_status_hud()
 
     def _on_duration_changed(self, duration):
-        self.slider.setRange(0, duration)
-        if self.current_clip_index >= 0:
-            clip = self.clips[self.current_clip_index]
+        if 0 <= self.current_idx < len(self.clips):
+            clip = self.clips[self.current_idx]
             if clip.duration_ms == 0:
                 clip.duration_ms = duration
                 clip.end_ms = duration
-                self._update_current_item_text()
+                self._update_status_hud()
 
-    def _update_time_label(self, current_ms, total_ms):
-        c_sec = current_ms // 1000
-        t_sec = total_ms // 1000
-        self.lbl_time.setText(f"{c_sec // 60:02}:{c_sec % 60:02} / {t_sec // 60:02}:{t_sec % 60:02}")
+    def _on_position_changed(self, pos):
+        if 0 <= self.current_idx < len(self.clips):
+            clip = self.clips[self.current_idx]
+            if clip.end_ms > 0 and pos >= clip.end_ms:
+                if self.current_idx + 1 < len(self.clips):
+                    self._next_clip()
+                else:
+                    self.player.setPosition(clip.start_ms)
 
-    def _set_in_point(self):
-        if self.current_clip_index < 0:
+    def _format_ms(self, ms: int) -> str:
+        s = ms // 1000
+        return f"{s // 60:02}:{s % 60:02}"
+
+    def _update_status_hud(self):
+        if not (0 <= self.current_idx < len(self.clips)):
             return
-        pos = self.player.position()
-        clip = self.clips[self.current_clip_index]
-        if pos < clip.end_ms:
-            clip.start_ms = pos
-            self._update_current_item_text()
+        clip = self.clips[self.current_idx]
+        name = Path(clip.path).name
+        start_str = self._format_ms(clip.start_ms)
+        end_str = self._format_ms(clip.end_ms)
+        info = f"[{self.current_idx + 1}/{len(self.clips)}] {name}  |  Cut: {start_str} - {end_str}"
+        self._show_hud(info)
 
-    def _set_out_point(self):
-        if self.current_clip_index < 0:
-            return
-        pos = self.player.position()
-        clip = self.clips[self.current_clip_index]
-        if pos > clip.start_ms:
-            clip.end_ms = pos
-            self._update_current_item_text()
+    def _show_hud(self, text: str):
+        self.hud.setText(text)
+        self.hud.adjustSize()
+        self.hud.show()
+        self.hud_timer.start(2500)
 
-    def _reset_cut_points(self):
-        if self.current_clip_index < 0:
-            return
-        clip = self.clips[self.current_clip_index]
-        clip.start_ms = 0
-        clip.end_ms = clip.duration_ms
-        self._update_current_item_text()
-
-    def _update_current_item_text(self):
-        row = self.current_clip_index
-        if row >= 0:
-            item = self.list_widget.item(row)
-            item.setText(self.clips[row].display_name())
+    def _fade_hud(self):
+        if self.clips:
+            self.hud.hide()
 
     def _export(self):
         if not self.clips:
-            QMessageBox.warning(self, "Eroare", "Nu exista clipuri in lista.")
+            QMessageBox.warning(self, "Atenție", "Nu ai adăugat niciun videoclip.")
             return
 
-        out_path, _ = QFileDialog.getSaveFileName(self, "Salveaza video", "", "MP4 Files (*.mp4)")
+        out_path, _ = QFileDialog.getSaveFileName(self, "Exportă Video Final", "", "MP4 Video (*.mp4)")
         if not out_path:
             return
 
-        self.player.stop()
-
-        ordered_clips = []
-        for idx in range(self.list_widget.count()):
-            item_text = self.list_widget.item(idx).text()
-            clip = next(c for c in self.clips if c.display_name() == item_text)
-            ordered_clips.append(clip)
+        self.player.pause()
+        self._show_hud("Exportare în curs...")
+        QApplication.processEvents()
 
         try:
-            VideoEngine.export_timeline(ordered_clips, out_path)
-            QMessageBox.information(self, "Succes", "Exportul a fost finalizat cu succes.")
+            VideoEngine.export_timeline(self.clips, out_path)
+            self._show_hud("Export finalizat cu succes!")
+            QMessageBox.information(self, "Succes", "Videoclipul a fost generat.")
         except Exception as e:
-            QMessageBox.critical(self, "Eroare", f"Eroare la procesare: {e}")
+            QMessageBox.critical(self, "Eroare", f"Eroare FFmpeg: {e}")
+            self._show_hud("Eroare la export")
