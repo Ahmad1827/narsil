@@ -1,6 +1,7 @@
 import sys
 import os
 import re
+from urllib.parse import unquote
 from pathlib import Path
 from typing import List
 from enum import Enum, auto
@@ -26,11 +27,18 @@ from src.engine import VideoEngine
 
 
 def resolve_video_path(path_str: str) -> str:
-    path_str = path_str.strip().strip("'\"")
-    if path_str.startswith("file:///"):
+    if not path_str:
+        return ""
+    path_str = unquote(path_str.strip().strip("'\""))
+    if path_str.startswith("file://localhost/"):
+        path_str = path_str[16:]
+    elif path_str.startswith("file:///"):
         path_str = path_str[8:]
     elif path_str.startswith("file://"):
         path_str = path_str[7:]
+
+    if path_str.startswith('/') and len(path_str) >= 3 and path_str[2] == ':':
+        path_str = path_str[1:]
 
     if sys.platform != "win32":
         match = re.match(r'^([a-zA-Z]):[\\/](.*)', path_str)
@@ -38,9 +46,9 @@ def resolve_video_path(path_str: str) -> str:
             drive = match.group(1).lower()
             rest = match.group(2).replace('\\', '/')
             return f"/mnt/{drive}/{rest}"
+        else:
+            path_str = path_str.replace('\\', '/')
     else:
-        if path_str.startswith('/') and len(path_str) >= 3 and path_str[2] == ':':
-            path_str = path_str[1:]
         path_str = path_str.replace('/', '\\')
 
     return path_str
@@ -389,11 +397,10 @@ class GreekTimelineWidget(OverlayWindow):
 class VideoSurface(QVideoWidget):
     double_clicked = pyqtSignal()
     clicked = pyqtSignal()
-    files_dropped = pyqtSignal(list)
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setAcceptDrops(True)
+        self.setAcceptDrops(False)
         self.setMouseTracking(True)
         self.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatio)
         
@@ -422,44 +429,6 @@ class VideoSurface(QVideoWidget):
             event.accept()
         else:
             super().mousePressEvent(event)
-
-    def dragEnterEvent(self, event: QDragEnterEvent):
-        if event.mimeData().hasUrls() or event.mimeData().hasText():
-            event.acceptProposedAction()
-        else:
-            super().dragEnterEvent(event)
-
-    def dragMoveEvent(self, event):
-        if event.mimeData().hasUrls() or event.mimeData().hasText():
-            event.acceptProposedAction()
-        else:
-            super().dragMoveEvent(event)
-
-    def dropEvent(self, event: QDropEvent):
-        mime = event.mimeData()
-        valid_exts = ('.mp4', '.mkv', '.avi', '.mov', '.webm', '.m4v', '.wmv', '.flv')
-        raw_candidates = []
-
-        if mime.hasUrls():
-            for url in mime.urls():
-                raw = url.toLocalFile() or url.toString()
-                raw_candidates.append(raw)
-        
-        if mime.hasText():
-            for line in mime.text().splitlines():
-                raw_candidates.append(line.strip())
-
-        parsed_paths = []
-        for raw in raw_candidates:
-            conv = resolve_video_path(raw)
-            if conv.lower().endswith(valid_exts):
-                parsed_paths.append(conv)
-
-        if parsed_paths:
-            self.files_dropped.emit(parsed_paths)
-            event.acceptProposedAction()
-            return
-        super().dropEvent(event)
 
 
 class MainWindow(QMainWindow):
@@ -584,7 +553,6 @@ class MainWindow(QMainWindow):
     def _bind_events(self):
         self.video_widget.double_clicked.connect(self.toggle_fullscreen)
         self.video_widget.clicked.connect(self._toggle_playback)
-        self.video_widget.files_dropped.connect(self._handle_files_added)
         self.timeline.seek_requested.connect(self._on_seek_requested)
         self.player.durationChanged.connect(self._on_duration_changed)
         self.player.positionChanged.connect(self._on_position_changed)
@@ -708,7 +676,46 @@ class MainWindow(QMainWindow):
         if self.is_idle and self.timeline_opacity.opacity() == 0.0:
             self._set_cursor_hidden(True)
 
+    def _extract_dropped_paths(self, mime_data) -> List[str]:
+        raw_candidates = []
+        if mime_data.hasUrls():
+            for url in mime_data.urls():
+                raw = url.toLocalFile() or url.path() or url.toString()
+                if raw:
+                    raw_candidates.append(raw)
+        if mime_data.hasText():
+            for line in mime_data.text().splitlines():
+                if line.strip():
+                    raw_candidates.append(line.strip())
+        if mime_data.hasFormat("text/uri-list"):
+            data = bytes(mime_data.data("text/uri-list")).decode('utf-8', errors='ignore')
+            for line in data.splitlines():
+                if line.strip():
+                    raw_candidates.append(line.strip())
+
+        valid_exts = ('.mp4', '.mkv', '.avi', '.mov', '.webm', '.m4v', '.wmv', '.flv')
+        parsed_paths = []
+        for raw in raw_candidates:
+            conv = resolve_video_path(raw)
+            if conv and conv.lower().endswith(valid_exts):
+                if conv not in parsed_paths:
+                    parsed_paths.append(conv)
+        return parsed_paths
+
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if event.type() in (QEvent.Type.DragEnter, QEvent.Type.DragMove):
+            d_event = event
+            if d_event.mimeData().hasUrls() or d_event.mimeData().hasText() or d_event.mimeData().hasFormat("text/uri-list"):
+                d_event.acceptProposedAction()
+                return True
+        elif event.type() == QEvent.Type.Drop:
+            d_event = event
+            paths = self._extract_dropped_paths(d_event.mimeData())
+            if paths:
+                self._handle_files_added(paths)
+                d_event.acceptProposedAction()
+                return True
+
         if not event.spontaneous():
             return super().eventFilter(watched, event)
 
@@ -776,37 +783,24 @@ class MainWindow(QMainWindow):
         self._wake_ui()
 
     def dragEnterEvent(self, event: QDragEnterEvent):
-        self._wake_ui()
-        event.acceptProposedAction()
+        if event.mimeData().hasUrls() or event.mimeData().hasText() or event.mimeData().hasFormat("text/uri-list"):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
 
     def dragMoveEvent(self, event):
-        event.acceptProposedAction()
+        if event.mimeData().hasUrls() or event.mimeData().hasText() or event.mimeData().hasFormat("text/uri-list"):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
 
     def dropEvent(self, event: QDropEvent):
-        mime = event.mimeData()
-        valid_exts = ('.mp4', '.mkv', '.avi', '.mov', '.webm', '.m4v', '.wmv', '.flv')
-        raw_candidates = []
-
-        if mime.hasUrls():
-            for url in mime.urls():
-                raw = url.toLocalFile() or url.toString()
-                raw_candidates.append(raw)
-        
-        if mime.hasText():
-            for line in mime.text().splitlines():
-                raw_candidates.append(line.strip())
-
-        parsed_paths = []
-        for raw in raw_candidates:
-            conv = resolve_video_path(raw)
-            if conv.lower().endswith(valid_exts):
-                parsed_paths.append(conv)
-
-        if parsed_paths:
-            self.files_dropped.emit(parsed_paths)
+        paths = self._extract_dropped_paths(event.mimeData())
+        if paths:
+            self._handle_files_added(paths)
             event.acceptProposedAction()
-            return
-        super().dropEvent(event)
+        else:
+            event.ignore()
 
     def _open_files_dialog(self):
         files, _ = QFileDialog.getOpenFileNames(
@@ -816,11 +810,13 @@ class MainWindow(QMainWindow):
             self._handle_files_added(files)
 
     def _handle_files_added(self, paths: List[str]):
-        first_load = len(self.clips) == 0
+        if not paths:
+            return
+        should_play = (len(self.clips) == 0 or self.current_idx < 0)
         for p in paths:
             self.clips.append(VideoClip(p))
 
-        if first_load:
+        if should_play:
             self.current_idx = 0
             self._load_current_clip()
         
