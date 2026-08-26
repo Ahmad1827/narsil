@@ -1,11 +1,11 @@
 import sys
 from pathlib import Path
-from typing import List, Optional
-from PyQt6.QtCore import Qt, QUrl, QTime, QTimer, pyqtSignal, QPoint
+from typing import List
+from PyQt6.QtCore import Qt, QUrl, QTimer, pyqtSignal, QPoint
 from PyQt6.QtGui import QAction, QColor, QFont, QKeySequence, QShortcut, QMouseEvent, QPainter, QLinearGradient, QPen
 from PyQt6.QtWidgets import (
-    QMainWindow, QWidget, QVBoxLayout, QLabel,
-    QFileDialog, QMessageBox, QMenu, QGraphicsDropShadowEffect
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QLabel, QPushButton, QFileDialog, QMessageBox, QMenu
 )
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PyQt6.QtMultimediaWidgets import QVideoWidget
@@ -14,70 +14,88 @@ from src.models import VideoClip
 from src.engine import VideoEngine
 
 
-NAUTICAL_STYLESHEET = """
-QMainWindow {
-    background-color: #050d18;
-}
-
-QMenu {
-    background-color: #0b1a2e;
-    color: #e0f2fe;
-    border: 1px solid #144272;
-    border-radius: 6px;
-    padding: 6px 0px;
-    font-family: 'Segoe UI', sans-serif;
-    font-size: 13px;
-}
-
-QMenu::item {
-    padding: 7px 24px 7px 20px;
-    margin: 1px 4px;
-    border-radius: 4px;
-}
-
-QMenu::item:selected {
-    background-color: #1b4965;
-    color: #64dfdf;
-}
-
-QMenu::separator {
-    height: 1px;
-    background-color: #144272;
-    margin: 5px 8px;
-}
-"""
-
-
-class OceanicFrame(QWidget):
+class CustomTitleBar(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.zen_mode = False
+        self.parent_window = parent
+        self.drag_start_position = QPoint()
+        self.setFixedHeight(36)
+        
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(14, 0, 8, 0)
+        layout.setSpacing(8)
 
-    def set_zen_mode(self, enabled: bool):
-        self.zen_mode = enabled
-        self.update()
+        self.title_label = QLabel("⚓ NARSIL")
+        self.title_label.setStyleSheet("color: #64dfdf; font-weight: bold; font-size: 12px; letter-spacing: 1px;")
+        layout.addWidget(self.title_label)
+
+        layout.addStretch()
+
+        btn_style = """
+            QPushButton {
+                background-color: transparent;
+                color: #72efdd;
+                border: 1px solid transparent;
+                border-radius: 4px;
+                font-size: 12px;
+                font-weight: bold;
+                width: 28px;
+                height: 22px;
+            }
+            QPushButton:hover {
+                background-color: #144272;
+                border: 1px solid #64dfdf;
+                color: #ffffff;
+            }
+        """
+
+        self.btn_min = QPushButton("—")
+        self.btn_min.setStyleSheet(btn_style)
+        self.btn_min.clicked.connect(self.parent_window.showMinimized)
+        layout.addWidget(self.btn_min)
+
+        self.btn_max = QPushButton("◻")
+        self.btn_max.setStyleSheet(btn_style)
+        self.btn_max.clicked.connect(self.parent_window.toggle_fullscreen)
+        layout.addWidget(self.btn_max)
+
+        self.btn_close = QPushButton("✕")
+        self.btn_close.setStyleSheet(btn_style + """
+            QPushButton:hover {
+                background-color: #9d0208;
+                border: 1px solid #d90429;
+                color: #ffffff;
+            }
+        """)
+        self.btn_close.clicked.connect(self.parent_window.close)
+        layout.addWidget(self.btn_close)
 
     def paintEvent(self, event):
-        if self.zen_mode:
-            return
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-        rect = self.rect().adjusted(1, 1, -1, -1)
-        
         grad = QLinearGradient(0, 0, self.width(), self.height())
-        grad.setColorAt(0.0, QColor("#144272"))
-        grad.setColorAt(0.5, QColor("#0a2647"))
-        grad.setColorAt(1.0, QColor("#205295"))
-        
-        pen = QPen(grad, 3)
-        painter.setPen(pen)
-        painter.drawRoundedRect(rect, 10, 10)
+        grad.setColorAt(0.0, QColor("#051329"))
+        grad.setColorAt(0.5, QColor("#0d2538"))
+        grad.setColorAt(1.0, QColor("#144272"))
+        painter.fillRect(self.rect(), grad)
 
-        inner_rect = rect.adjusted(4, 4, -4, -4)
-        inner_pen = QPen(QColor(100, 223, 223, 60), 1)
-        painter.setPen(inner_pen)
-        painter.drawRoundedRect(inner_rect, 7, 7)
+        pen = QPen(QColor("#64dfdf"), 1)
+        painter.setPen(pen)
+        painter.drawLine(0, self.height() - 1, self.width(), self.height() - 1)
+
+    def mousePressEvent(self, event: QMouseEvent):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.drag_start_position = event.globalPosition().toPoint() - self.parent_window.frameGeometry().topLeft()
+            event.accept()
+
+    def mouseMoveEvent(self, event: QMouseEvent):
+        if event.buttons() == Qt.MouseButton.LeftButton and not self.parent_window.isFullScreen():
+            self.parent_window.move(event.globalPosition().toPoint() - self.drag_start_position)
+            event.accept()
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.parent_window.toggle_fullscreen()
+            event.accept()
 
 
 class VideoSurface(QVideoWidget):
@@ -104,12 +122,11 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("Narsil")
         self.resize(1024, 600)
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint)
         self.setAcceptDrops(True)
-        self.setStyleSheet(NAUTICAL_STYLESHEET)
 
         self.clips: List[VideoClip] = []
         self.current_idx = -1
-        self.is_zen = False
 
         self.player = QMediaPlayer()
         self.audio = QAudioOutput()
@@ -120,49 +137,67 @@ class MainWindow(QMainWindow):
         self._bind_events()
 
     def _build_ui(self):
-        self.frame_container = OceanicFrame(self)
-        self.frame_layout = QVBoxLayout(self.frame_container)
-        self.frame_layout.setContentsMargins(10, 10, 10, 10)
+        self.main_container = QWidget(self)
+        self.main_layout = QVBoxLayout(self.main_container)
+        self.main_layout.setContentsMargins(0, 0, 0, 0)
+        self.main_layout.setSpacing(0)
+
+        self.title_bar = CustomTitleBar(self)
+        self.main_layout.addWidget(self.title_bar)
 
         self.video_widget = VideoSurface(self)
         self.player.setVideoOutput(self.video_widget)
-        self.frame_layout.addWidget(self.video_widget)
+        self.main_layout.addWidget(self.video_widget, stretch=1)
 
         self.hud = QLabel(self.video_widget)
         self.hud.setStyleSheet("""
-            background-color: rgba(5, 13, 24, 0.78);
+            background-color: rgba(5, 19, 41, 0.85);
             color: #64dfdf;
-            border: 1px solid rgba(100, 223, 223, 0.35);
-            border-radius: 5px;
-            padding: 6px 12px;
-            font-size: 12px;
-            font-weight: 500;
+            border: 1px solid #144272;
+            border-radius: 4px;
+            padding: 6px 14px;
+            font-size: 13px;
         """)
-        self.hud.setText("Trage fisiere video aici")
-        self.hud.move(18, 18)
+        self.hud.setText("Trage videoclipurile aici")
+        self.hud.move(20, 20)
         self.hud.show()
 
         self.hud_timer = QTimer(self)
         self.hud_timer.setSingleShot(True)
         self.hud_timer.timeout.connect(self._fade_hud)
 
-        self.setCentralWidget(self.frame_container)
+        self.setCentralWidget(self.main_container)
 
     def _setup_shortcuts(self):
         QShortcut(QKeySequence(Qt.Key.Key_Space), self, self._toggle_playback)
+        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self.exit_fullscreen)
+        QShortcut(QKeySequence("F"), self, self.toggle_fullscreen)
         QShortcut(QKeySequence("I"), self, self._set_in_point)
         QShortcut(QKeySequence("O"), self, self._set_out_point)
         QShortcut(QKeySequence("R"), self, self._reset_cut)
         QShortcut(QKeySequence("N"), self, self._next_clip)
         QShortcut(QKeySequence("P"), self, self._prev_clip)
         QShortcut(QKeySequence("Ctrl+E"), self, self._export)
-        QShortcut(QKeySequence("F"), self, self._toggle_zen_mode)
 
     def _bind_events(self):
-        self.video_widget.double_clicked.connect(self._toggle_zen_mode)
+        self.video_widget.double_clicked.connect(self.toggle_fullscreen)
         self.video_widget.clicked.connect(self._toggle_playback)
         self.player.durationChanged.connect(self._on_duration_changed)
         self.player.positionChanged.connect(self._on_position_changed)
+
+    def toggle_fullscreen(self):
+        if self.isFullScreen():
+            self.exit_fullscreen()
+        else:
+            self.title_bar.hide()
+            self.showFullScreen()
+            self._show_hud("Fullscreen (Apasă ESC sau Dublu-Click pentru a ieși)")
+
+    def exit_fullscreen(self):
+        if self.isFullScreen():
+            self.title_bar.show()
+            self.showNormal()
+            self._show_hud("Fereastră")
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
@@ -188,66 +223,52 @@ class MainWindow(QMainWindow):
             self.current_idx = 0
             self._load_current_clip()
         
-        self._show_hud(f"Adaugat {len(new_paths)} clipuri | Total: {len(self.clips)}")
+        self._show_hud(f"+{len(new_paths)} clipuri adăugate | Total: {len(self.clips)}")
         event.acceptProposedAction()
 
     def contextMenuEvent(self, event):
         menu = QMenu(self)
+        menu.setStyleSheet("""
+            QMenu {
+                background-color: #07192f;
+                color: #e0f2fe;
+                border: 1px solid #144272;
+                border-radius: 4px;
+                padding: 4px 0px;
+                font-size: 13px;
+            }
+            QMenu::item {
+                padding: 6px 20px;
+            }
+            QMenu::item:selected {
+                background-color: #144272;
+                color: #64dfdf;
+            }
+            QMenu::separator {
+                height: 1px;
+                background-color: #144272;
+                margin: 4px 6px;
+            }
+        """)
 
         is_playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
-        act_play = menu.addAction("Pauză" if is_playing else "Redare")
-        act_play.setShortcut("Space")
-        act_play.triggered.connect(self._toggle_playback)
-
+        menu.addAction("Pauză" if is_playing else "Redare", self._toggle_playback)
         menu.addSeparator()
 
-        act_in = menu.addAction("Setează Start (Cut In)")
-        act_in.setShortcut("I")
-        act_in.triggered.connect(self._set_in_point)
-
-        act_out = menu.addAction("Setează Sfârșit (Cut Out)")
-        act_out.setShortcut("O")
-        act_out.triggered.connect(self._set_out_point)
-
-        act_reset = menu.addAction("Resetează Tăietura")
-        act_reset.setShortcut("R")
-        act_reset.triggered.connect(self._reset_cut)
-
+        menu.addAction("Set In (Început)", self._set_in_point)
+        menu.addAction("Set Out (Sfârșit)", self._set_out_point)
+        menu.addAction("Resetează Tăietura", self._reset_cut)
         menu.addSeparator()
 
-        act_prev = menu.addAction("Clipul Anterior")
-        act_prev.setShortcut("P")
-        act_prev.triggered.connect(self._prev_clip)
-
-        act_next = menu.addAction("Clipul Următor")
-        act_next.setShortcut("N")
-        act_next.triggered.connect(self._next_clip)
-
-        act_del = menu.addAction("Elimină Clipul Curent")
-        act_del.triggered.connect(self._remove_current_clip)
-
+        menu.addAction("Clipul Următor", self._next_clip)
+        menu.addAction("Clipul Anterior", self._prev_clip)
+        menu.addAction("Șterge Clipul Curent", self._remove_current_clip)
         menu.addSeparator()
 
-        act_export = menu.addAction("Exportă Video...")
-        act_export.setShortcut("Ctrl+E")
-        act_export.triggered.connect(self._export)
-
-        act_zen = menu.addAction("Ieși din Zen Mode" if self.is_zen else "Zen Mode (Fără Ramă)")
-        act_zen.setShortcut("F")
-        act_zen.triggered.connect(self._toggle_zen_mode)
+        menu.addAction("Exportă Timeline...", self._export)
+        menu.addAction("Fullscreen / Windowed", self.toggle_fullscreen)
 
         menu.exec(event.globalPos())
-
-    def _toggle_zen_mode(self):
-        self.is_zen = not self.is_zen
-        if self.is_zen:
-            self.frame_layout.setContentsMargins(0, 0, 0, 0)
-            self.frame_container.set_zen_mode(True)
-            self._show_hud("Zen Mode Activat (Dublu-click pentru restaurare)")
-        else:
-            self.frame_layout.setContentsMargins(10, 10, 10, 10)
-            self.frame_container.set_zen_mode(False)
-            self._show_hud("Mod Standard")
 
     def _load_current_clip(self):
         if 0 <= self.current_idx < len(self.clips):
@@ -271,14 +292,14 @@ class MainWindow(QMainWindow):
             self.current_idx += 1
             self._load_current_clip()
         else:
-            self._show_hud("Ai ajuns la ultimul clip")
+            self._show_hud("Ultimul clip din listă")
 
     def _prev_clip(self):
         if self.current_idx > 0:
             self.current_idx -= 1
             self._load_current_clip()
         else:
-            self._show_hud("Ești la primul clip")
+            self._show_hud("Primul clip din listă")
 
     def _remove_current_clip(self):
         if 0 <= self.current_idx < len(self.clips):
@@ -342,8 +363,7 @@ class MainWindow(QMainWindow):
         name = Path(clip.path).name
         start_str = self._format_ms(clip.start_ms)
         end_str = self._format_ms(clip.end_ms)
-        info = f"[{self.current_idx + 1}/{len(self.clips)}] {name}  |  Cut: {start_str} - {end_str}"
-        self._show_hud(info)
+        self._show_hud(f"[{self.current_idx + 1}/{len(self.clips)}] {name}  |  {start_str} - {end_str}")
 
     def _show_hud(self, text: str):
         self.hud.setText(text)
@@ -357,7 +377,7 @@ class MainWindow(QMainWindow):
 
     def _export(self):
         if not self.clips:
-            QMessageBox.warning(self, "Atenție", "Nu ai adăugat niciun videoclip.")
+            QMessageBox.warning(self, "Atenție", "Nu ai adăugat niciun clip.")
             return
 
         out_path, _ = QFileDialog.getSaveFileName(self, "Exportă Video Final", "", "MP4 Video (*.mp4)")
@@ -370,7 +390,7 @@ class MainWindow(QMainWindow):
 
         try:
             VideoEngine.export_timeline(self.clips, out_path)
-            self._show_hud("Export finalizat cu succes!")
+            self._show_hud("Export finalizat!")
             QMessageBox.information(self, "Succes", "Videoclipul a fost generat.")
         except Exception as e:
             QMessageBox.critical(self, "Eroare", f"Eroare FFmpeg: {e}")
