@@ -1,8 +1,12 @@
 import sys
 from pathlib import Path
 from typing import List
-from PyQt6.QtCore import Qt, QUrl, QTimer, pyqtSignal, QPoint
-from PyQt6.QtGui import QAction, QColor, QFont, QKeySequence, QShortcut, QMouseEvent, QPainter, QLinearGradient, QPen
+from enum import Enum, auto
+from PyQt6.QtCore import Qt, QUrl, QTimer, pyqtSignal, QPoint, QRect
+from PyQt6.QtGui import (
+    QColor, QKeySequence, QShortcut, QMouseEvent, QDragEnterEvent,
+    QDropEvent, QPainter, QLinearGradient, QPen, QCursor, QGuiApplication
+)
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QFileDialog, QMessageBox, QMenu
@@ -14,15 +18,27 @@ from src.models import VideoClip
 from src.engine import VideoEngine
 
 
+class Edge(Enum):
+    NONE = auto()
+    LEFT = auto()
+    RIGHT = auto()
+    TOP = auto()
+    BOTTOM = auto()
+    TOP_LEFT = auto()
+    TOP_RIGHT = auto()
+    BOTTOM_LEFT = auto()
+    BOTTOM_RIGHT = auto()
+
+
 class CustomTitleBar(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.parent_window = parent
-        self.drag_start_position = QPoint()
-        self.setFixedHeight(36)
+        self.drag_start_pos = QPoint()
+        self.setFixedHeight(34)
         
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(14, 0, 8, 0)
+        layout.setContentsMargins(12, 0, 8, 0)
         layout.setSpacing(8)
 
         self.title_label = QLabel("⚓ NARSIL")
@@ -56,7 +72,7 @@ class CustomTitleBar(QWidget):
 
         self.btn_max = QPushButton("◻")
         self.btn_max.setStyleSheet(btn_style)
-        self.btn_max.clicked.connect(self.parent_window.toggle_fullscreen)
+        self.btn_max.clicked.connect(self.parent_window.toggle_maximize)
         layout.addWidget(self.btn_max)
 
         self.btn_close = QPushButton("✕")
@@ -83,24 +99,31 @@ class CustomTitleBar(QWidget):
         painter.drawLine(0, self.height() - 1, self.width(), self.height() - 1)
 
     def mousePressEvent(self, event: QMouseEvent):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.drag_start_position = event.globalPosition().toPoint() - self.parent_window.frameGeometry().topLeft()
+        if event.button() == Qt.MouseButton.LeftButton and not self.parent_window.isFullScreen():
+            self.drag_start_pos = event.globalPosition().toPoint() - self.parent_window.frameGeometry().topLeft()
             event.accept()
 
     def mouseMoveEvent(self, event: QMouseEvent):
         if event.buttons() == Qt.MouseButton.LeftButton and not self.parent_window.isFullScreen():
-            self.parent_window.move(event.globalPosition().toPoint() - self.drag_start_position)
+            if self.parent_window.is_maximized_workarea:
+                self.parent_window.toggle_maximize()
+            self.parent_window.move(event.globalPosition().toPoint() - self.drag_start_pos)
             event.accept()
 
     def mouseDoubleClickEvent(self, event: QMouseEvent):
         if event.button() == Qt.MouseButton.LeftButton:
-            self.parent_window.toggle_fullscreen()
+            self.parent_window.toggle_maximize()
             event.accept()
 
 
 class VideoSurface(QVideoWidget):
     double_clicked = pyqtSignal()
     clicked = pyqtSignal()
+    files_dropped = pyqtSignal(list)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -116,17 +139,53 @@ class VideoSurface(QVideoWidget):
         else:
             super().mousePressEvent(event)
 
+    def dragEnterEvent(self, event: QDragEnterEvent):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragMoveEvent(event)
+
+    def dropEvent(self, event: QDropEvent):
+        if event.mimeData().hasUrls():
+            valid_exts = ('.mp4', '.mkv', '.avi', '.mov', '.webm', '.m4v', '.wmv', '.flv')
+            paths = []
+            for url in event.mimeData().urls():
+                p = url.toLocalFile()
+                if not p and url.toString().startswith("file://"):
+                    p = url.toString().replace("file://", "")
+                if p and p.lower().endswith(valid_exts):
+                    paths.append(p)
+            if paths:
+                self.files_dropped.emit(paths)
+                event.acceptProposedAction()
+                return
+        super().dropEvent(event)
+
 
 class MainWindow(QMainWindow):
+    BORDER_SIZE = 8
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Narsil")
-        self.resize(1024, 600)
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint)
         self.setAcceptDrops(True)
+        self.setMouseTracking(True)
 
         self.clips: List[VideoClip] = []
         self.current_idx = -1
+        self.active_edge = Edge.NONE
+        self.resizing = False
+        self.drag_origin = QPoint()
+        self.initial_geom = QRect()
+        self.restore_geom = QRect(100, 100, 1024, 600)
+        self.is_maximized_workarea = True
 
         self.player = QMediaPlayer()
         self.audio = QAudioOutput()
@@ -135,30 +194,41 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._setup_shortcuts()
         self._bind_events()
+        self._fit_to_work_area()
+
+    def _fit_to_work_area(self):
+        screen = QGuiApplication.primaryScreen()
+        if screen:
+            self.setGeometry(screen.availableGeometry())
+            self.is_maximized_workarea = True
 
     def _build_ui(self):
-        self.main_container = QWidget(self)
-        self.main_layout = QVBoxLayout(self.main_container)
-        self.main_layout.setContentsMargins(0, 0, 0, 0)
+        self.central_widget = QWidget(self)
+        self.central_widget.setMouseTracking(True)
+        self.central_widget.setAcceptDrops(True)
+        
+        self.main_layout = QVBoxLayout(self.central_widget)
+        self.main_layout.setContentsMargins(self.BORDER_SIZE, self.BORDER_SIZE, self.BORDER_SIZE, self.BORDER_SIZE)
         self.main_layout.setSpacing(0)
 
         self.title_bar = CustomTitleBar(self)
         self.main_layout.addWidget(self.title_bar)
 
         self.video_widget = VideoSurface(self)
+        self.video_widget.setMouseTracking(True)
         self.player.setVideoOutput(self.video_widget)
         self.main_layout.addWidget(self.video_widget, stretch=1)
 
         self.hud = QLabel(self.video_widget)
         self.hud.setStyleSheet("""
-            background-color: rgba(5, 19, 41, 0.85);
+            background-color: rgba(5, 19, 41, 0.88);
             color: #64dfdf;
             border: 1px solid #144272;
             border-radius: 4px;
             padding: 6px 14px;
             font-size: 13px;
         """)
-        self.hud.setText("Trage videoclipurile aici")
+        self.hud.setText("Drag & drop video files here")
         self.hud.move(20, 20)
         self.hud.show()
 
@@ -166,12 +236,13 @@ class MainWindow(QMainWindow):
         self.hud_timer.setSingleShot(True)
         self.hud_timer.timeout.connect(self._fade_hud)
 
-        self.setCentralWidget(self.main_container)
+        self.setCentralWidget(self.central_widget)
 
     def _setup_shortcuts(self):
         QShortcut(QKeySequence(Qt.Key.Key_Space), self, self._toggle_playback)
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self.exit_fullscreen)
         QShortcut(QKeySequence("F"), self, self.toggle_fullscreen)
+        QShortcut(QKeySequence("M"), self, self.toggle_maximize)
         QShortcut(QKeySequence("I"), self, self._set_in_point)
         QShortcut(QKeySequence("O"), self, self._set_out_point)
         QShortcut(QKeySequence("R"), self, self._reset_cut)
@@ -182,49 +253,190 @@ class MainWindow(QMainWindow):
     def _bind_events(self):
         self.video_widget.double_clicked.connect(self.toggle_fullscreen)
         self.video_widget.clicked.connect(self._toggle_playback)
+        self.video_widget.files_dropped.connect(self._handle_files_dropped)
         self.player.durationChanged.connect(self._on_duration_changed)
         self.player.positionChanged.connect(self._on_position_changed)
+
+    def paintEvent(self, event):
+        if self.isFullScreen():
+            return
+        painter = QPainter(self)
+        w, h = self.width(), self.height()
+
+        grad = QLinearGradient(0, 0, w, h)
+        grad.setColorAt(0.0, QColor("#144272"))
+        grad.setColorAt(0.5, QColor("#0d2538"))
+        grad.setColorAt(1.0, QColor("#205295"))
+
+        painter.setPen(QPen(grad, 4))
+        painter.drawRect(2, 2, w - 4, h - 4)
+
+        painter.setPen(QPen(QColor(100, 223, 223, 140), 1))
+        painter.drawRect(5, 5, w - 10, h - 10)
+
+    def _get_edge(self, pos: QPoint) -> Edge:
+        if self.isFullScreen() or self.is_maximized_workarea:
+            return Edge.NONE
+        
+        x, y = pos.x(), pos.y()
+        w, h = self.width(), self.height()
+        b = self.BORDER_SIZE
+
+        left = x <= b
+        right = x >= w - b
+        top = y <= b
+        bottom = y >= h - b
+
+        if top and left: return Edge.TOP_LEFT
+        if top and right: return Edge.TOP_RIGHT
+        if bottom and left: return Edge.BOTTOM_LEFT
+        if bottom and right: return Edge.BOTTOM_RIGHT
+        if left: return Edge.LEFT
+        if right: return Edge.RIGHT
+        if top: return Edge.TOP
+        if bottom: return Edge.BOTTOM
+        return Edge.NONE
+
+    def _update_cursor(self, edge: Edge):
+        cursors = {
+            Edge.LEFT: Qt.CursorShape.SizeHorCursor,
+            Edge.RIGHT: Qt.CursorShape.SizeHorCursor,
+            Edge.TOP: Qt.CursorShape.SizeVerCursor,
+            Edge.BOTTOM: Qt.CursorShape.SizeVerCursor,
+            Edge.TOP_LEFT: Qt.CursorShape.SizeFDiagCursor,
+            Edge.BOTTOM_RIGHT: Qt.CursorShape.SizeFDiagCursor,
+            Edge.TOP_RIGHT: Qt.CursorShape.SizeBDiagCursor,
+            Edge.BOTTOM_LEFT: Qt.CursorShape.SizeBDiagCursor,
+            Edge.NONE: Qt.CursorShape.ArrowCursor
+        }
+        self.setCursor(QCursor(cursors[edge]))
+
+    def mousePressEvent(self, event: QMouseEvent):
+        if event.button() == Qt.MouseButton.LeftButton and not self.isFullScreen() and not self.is_maximized_workarea:
+            edge = self._get_edge(event.pos())
+            if edge != Edge.NONE:
+                self.resizing = True
+                self.active_edge = edge
+                self.drag_origin = event.globalPosition().toPoint()
+                self.initial_geom = self.geometry()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent):
+        if self.resizing and not self.isFullScreen() and not self.is_maximized_workarea:
+            cur_pos = event.globalPosition().toPoint()
+            dx = cur_pos.x() - self.drag_origin.x()
+            dy = cur_pos.y() - self.drag_origin.y()
+            
+            x = self.initial_geom.x()
+            y = self.initial_geom.y()
+            w = self.initial_geom.width()
+            h = self.initial_geom.height()
+            
+            min_w, min_h = 360, 240
+
+            if self.active_edge in (Edge.LEFT, Edge.TOP_LEFT, Edge.BOTTOM_LEFT):
+                new_w = max(min_w, w - dx)
+                x = x + (w - new_w)
+                w = new_w
+
+            if self.active_edge in (Edge.RIGHT, Edge.TOP_RIGHT, Edge.BOTTOM_RIGHT):
+                w = max(min_w, w + dx)
+
+            if self.active_edge in (Edge.TOP, Edge.TOP_LEFT, Edge.TOP_RIGHT):
+                new_h = max(min_h, h - dy)
+                y = y + (h - new_h)
+                h = new_h
+
+            if self.active_edge in (Edge.BOTTOM, Edge.BOTTOM_LEFT, Edge.BOTTOM_RIGHT):
+                h = max(min_h, h + dy)
+
+            self.setGeometry(x, y, w, h)
+            event.accept()
+        else:
+            edge = self._get_edge(event.pos())
+            self._update_cursor(edge)
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent):
+        self.resizing = False
+        self.active_edge = Edge.NONE
+        self._update_cursor(Edge.NONE)
+        super().mouseReleaseEvent(event)
+
+    def toggle_maximize(self):
+        if self.isFullScreen():
+            self.exit_fullscreen()
+            return
+
+        if self.is_maximized_workarea:
+            self.setGeometry(self.restore_geom)
+            self.is_maximized_workarea = False
+            self._show_hud("Windowed Mode")
+        else:
+            self.restore_geom = self.geometry()
+            self._fit_to_work_area()
+            self._show_hud("Maximized Mode (With Borders)")
 
     def toggle_fullscreen(self):
         if self.isFullScreen():
             self.exit_fullscreen()
         else:
             self.title_bar.hide()
+            self.main_layout.setContentsMargins(0, 0, 0, 0)
             self.showFullScreen()
-            self._show_hud("Fullscreen (Apasă ESC sau Dublu-Click pentru a ieși)")
+            self._show_hud("Fullscreen Mode (Double-click or ESC to restore)")
 
     def exit_fullscreen(self):
         if self.isFullScreen():
             self.title_bar.show()
+            self.main_layout.setContentsMargins(self.BORDER_SIZE, self.BORDER_SIZE, self.BORDER_SIZE, self.BORDER_SIZE)
             self.showNormal()
-            self._show_hud("Fereastră")
+            if self.is_maximized_workarea:
+                self._fit_to_work_area()
+            else:
+                self.setGeometry(self.restore_geom)
+            self._show_hud("Restored")
 
-    def dragEnterEvent(self, event):
+    def dragEnterEvent(self, event: QDragEnterEvent):
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
 
     def dragMoveEvent(self, event):
-        event.acceptProposedAction()
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragMoveEvent(event)
 
-    def dropEvent(self, event):
-        valid_exts = ('.mp4', '.mkv', '.avi', '.mov', '.webm', '.m4v')
-        new_paths = [
-            u.toLocalFile() for u in event.mimeData().urls()
-            if u.toLocalFile().lower().endswith(valid_exts)
-        ]
-        if not new_paths:
-            return
+    def dropEvent(self, event: QDropEvent):
+        if event.mimeData().hasUrls():
+            valid_exts = ('.mp4', '.mkv', '.avi', '.mov', '.webm', '.m4v', '.wmv', '.flv')
+            paths = []
+            for url in event.mimeData().urls():
+                p = url.toLocalFile()
+                if not p and url.toString().startswith("file://"):
+                    p = url.toString().replace("file://", "")
+                if p and p.lower().endswith(valid_exts):
+                    paths.append(p)
+            if paths:
+                self._handle_files_dropped(paths)
+                event.acceptProposedAction()
+                return
+        super().dropEvent(event)
 
+    def _handle_files_dropped(self, paths: List[str]):
         first_load = len(self.clips) == 0
-        for p in new_paths:
+        for p in paths:
             self.clips.append(VideoClip(p))
 
         if first_load:
             self.current_idx = 0
             self._load_current_clip()
         
-        self._show_hud(f"+{len(new_paths)} clipuri adăugate | Total: {len(self.clips)}")
-        event.acceptProposedAction()
+        self._show_hud(f"+{len(paths)} clip(s) added | Total: {len(self.clips)}")
 
     def contextMenuEvent(self, event):
         menu = QMenu(self)
@@ -252,21 +464,24 @@ class MainWindow(QMainWindow):
         """)
 
         is_playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
-        menu.addAction("Pauză" if is_playing else "Redare", self._toggle_playback)
+        menu.addAction("Pause" if is_playing else "Play", self._toggle_playback)
         menu.addSeparator()
 
-        menu.addAction("Set In (Început)", self._set_in_point)
-        menu.addAction("Set Out (Sfârșit)", self._set_out_point)
-        menu.addAction("Resetează Tăietura", self._reset_cut)
+        menu.addAction("Set Start (Cut In) [I]", self._set_in_point)
+        menu.addAction("Set End (Cut Out) [O]", self._set_out_point)
+        menu.addAction("Reset Cut [R]", self._reset_cut)
         menu.addSeparator()
 
-        menu.addAction("Clipul Următor", self._next_clip)
-        menu.addAction("Clipul Anterior", self._prev_clip)
-        menu.addAction("Șterge Clipul Curent", self._remove_current_clip)
+        menu.addAction("Next Clip [N]", self._next_clip)
+        menu.addAction("Previous Clip [P]", self._prev_clip)
+        menu.addAction("Remove Current Clip", self._remove_current_clip)
         menu.addSeparator()
 
-        menu.addAction("Exportă Timeline...", self._export)
-        menu.addAction("Fullscreen / Windowed", self.toggle_fullscreen)
+        menu.addAction("Maximize / Restore [M]", self.toggle_maximize)
+        menu.addAction("Toggle Fullscreen [F]", self.toggle_fullscreen)
+        menu.addSeparator()
+
+        menu.addAction("Export Final Video... [Ctrl+E]", self._export)
 
         menu.exec(event.globalPos())
 
@@ -282,24 +497,24 @@ class MainWindow(QMainWindow):
             return
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
             self.player.pause()
-            self._show_hud("Pauză")
+            self._show_hud("Paused")
         else:
             self.player.play()
-            self._show_hud("Redare")
+            self._show_hud("Playing")
 
     def _next_clip(self):
         if self.current_idx + 1 < len(self.clips):
             self.current_idx += 1
             self._load_current_clip()
         else:
-            self._show_hud("Ultimul clip din listă")
+            self._show_hud("Reached the last clip")
 
     def _prev_clip(self):
         if self.current_idx > 0:
             self.current_idx -= 1
             self._load_current_clip()
         else:
-            self._show_hud("Primul clip din listă")
+            self._show_hud("Already at the first clip")
 
     def _remove_current_clip(self):
         if 0 <= self.current_idx < len(self.clips):
@@ -310,7 +525,7 @@ class MainWindow(QMainWindow):
                 self._load_current_clip()
             else:
                 self.player.stop()
-                self._show_hud("Niciun clip în listă")
+                self._show_hud("Playlist is empty")
 
     def _set_in_point(self):
         if 0 <= self.current_idx < len(self.clips):
@@ -363,7 +578,7 @@ class MainWindow(QMainWindow):
         name = Path(clip.path).name
         start_str = self._format_ms(clip.start_ms)
         end_str = self._format_ms(clip.end_ms)
-        self._show_hud(f"[{self.current_idx + 1}/{len(self.clips)}] {name}  |  {start_str} - {end_str}")
+        self._show_hud(f"[{self.current_idx + 1}/{len(self.clips)}] {name}  |  Cut: {start_str} - {end_str}")
 
     def _show_hud(self, text: str):
         self.hud.setText(text)
@@ -377,21 +592,21 @@ class MainWindow(QMainWindow):
 
     def _export(self):
         if not self.clips:
-            QMessageBox.warning(self, "Atenție", "Nu ai adăugat niciun clip.")
+            QMessageBox.warning(self, "Warning", "No video clips have been added.")
             return
 
-        out_path, _ = QFileDialog.getSaveFileName(self, "Exportă Video Final", "", "MP4 Video (*.mp4)")
+        out_path, _ = QFileDialog.getSaveFileName(self, "Export Final Video", "", "MP4 Video (*.mp4)")
         if not out_path:
             return
 
         self.player.pause()
-        self._show_hud("Exportare în curs...")
+        self._show_hud("Exporting timeline...")
         QApplication.processEvents()
 
         try:
             VideoEngine.export_timeline(self.clips, out_path)
-            self._show_hud("Export finalizat!")
-            QMessageBox.information(self, "Succes", "Videoclipul a fost generat.")
+            self._show_hud("Export completed successfully!")
+            QMessageBox.information(self, "Success", "Video exported successfully.")
         except Exception as e:
-            QMessageBox.critical(self, "Eroare", f"Eroare FFmpeg: {e}")
-            self._show_hud("Eroare la export")
+            QMessageBox.critical(self, "Error", f"FFmpeg processing error: {e}")
+            self._show_hud("Export failed")
