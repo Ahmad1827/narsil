@@ -65,18 +65,6 @@ class Edge(Enum):
 
 
 class OverlayWindow(QWidget):
-    """
-    Base class for widgets that must render ON TOP of a QVideoWidget.
-
-    QVideoWidget draws through a native child window under the hood, and
-    native child windows always paint above ordinary Qt-painted sibling
-    widgets regardless of raise_()/z-order. Making the overlay a separate,
-    frameless, always-on-top top-level window sidesteps that entirely: it
-    lives outside the main window's widget tree, so the video surface has
-    no way to cover it, and the video widget never has to be resized or
-    made aware that the overlay exists.
-    """
-
     def __init__(self):
         super().__init__(
             None,
@@ -188,9 +176,6 @@ class GreekTimelineWidget(OverlayWindow):
 
     def __init__(self, bounds_provider):
         super().__init__()
-        # Callable returning the global QRect of the video/play area, used
-        # both to clamp manual dragging and to compute the default
-        # bottom-centered position.
         self.bounds_provider = bounds_provider
 
         self.position_ms = 0
@@ -201,7 +186,7 @@ class GreekTimelineWidget(OverlayWindow):
         self.is_dragging_box = False
         self.drag_offset = QPoint()
         self.custom_moved = False
-        self.custom_offset = QPoint(0, 0)  # offset from bounds top-left, once manually moved
+        self.custom_offset = QPoint(0, 0)
         self.setMouseTracking(True)
         self.setFixedHeight(38)
         self.setFixedWidth(420)
@@ -251,7 +236,7 @@ class GreekTimelineWidget(OverlayWindow):
             self.custom_moved = True
             bounds = self.bounds_provider()
             g_pos = event.globalPosition().toPoint()
-            target_pos = g_pos - self.drag_offset  # desired top-left, in global coords
+            target_pos = g_pos - self.drag_offset
             max_x = bounds.left() + max(0, bounds.width() - self.width())
             max_y = bounds.top() + max(0, bounds.height() - self.height())
             nx = max(bounds.left(), min(max_x, target_pos.x()))
@@ -498,10 +483,12 @@ class MainWindow(QMainWindow):
         self.last_mouse_pos = QPoint()
         self.is_idle = False
         self.blank_cursor = make_blank_cursor()
+        self.volume_level = 100
 
         self.player = QMediaPlayer()
         self.audio = QAudioOutput()
         self.player.setAudioOutput(self.audio)
+        self.audio.setVolume(1.0)
 
         self._build_ui()
         self._setup_shortcuts()
@@ -519,7 +506,6 @@ class MainWindow(QMainWindow):
             self._reposition_overlays()
 
     def _get_overlay_bounds(self) -> QRect:
-        """Global-coordinate rect of the play area, used to position/clamp the overlays."""
         top_left = self.central_widget.mapToGlobal(QPoint(0, 0))
         return QRect(top_left, self.central_widget.size())
 
@@ -541,9 +527,6 @@ class MainWindow(QMainWindow):
         self.player.setVideoOutput(self.video_widget)
         self.main_layout.addWidget(self.video_widget, stretch=1)
 
-        # --- Overlays: real top-level windows, NOT children of central_widget. ---
-        # This is the key fix — see OverlayWindow's docstring. They are shown
-        # for the first time in showEvent(), once we can compute real geometry.
         self.timeline = GreekTimelineWidget(self._get_overlay_bounds)
         self.timeline_opacity = QGraphicsOpacityEffect(self.timeline)
         self.timeline_opacity.setOpacity(1.0)
@@ -575,8 +558,6 @@ class MainWindow(QMainWindow):
             font-weight: bold;
             letter-spacing: 1px;
         """)
-        self.hud.setText("Drag & drop video files here (or press Ctrl+O)")
-        self.hud.adjustSize()
 
         self.hud_timer = QTimer(self)
         self.hud_timer.setSingleShot(True)
@@ -591,6 +572,8 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+O"), self, self._open_files_dialog)
         QShortcut(QKeySequence(Qt.Key.Key_Left), self, self._seek_backward_5min)
         QShortcut(QKeySequence(Qt.Key.Key_Right), self, self._seek_forward_5min)
+        QShortcut(QKeySequence(Qt.Key.Key_Up), self, self._volume_up)
+        QShortcut(QKeySequence(Qt.Key.Key_Down), self, self._volume_down)
         QShortcut(QKeySequence("I"), self, self._set_in_point)
         QShortcut(QKeySequence("O"), self, self._set_out_point)
         QShortcut(QKeySequence("R"), self, self._reset_cut)
@@ -617,8 +600,6 @@ class MainWindow(QMainWindow):
         self._reposition_overlays()
 
     def moveEvent(self, event):
-        # Overlays are separate top-level windows now, so they no longer
-        # move automatically with the main window — this keeps them synced.
         super().moveEvent(event)
         self._reposition_overlays()
 
@@ -627,8 +608,6 @@ class MainWindow(QMainWindow):
         self._reposition_overlays()
         if not self.timeline.isVisible():
             self.timeline.show()
-        if not self.hud.isVisible():
-            self.hud.show()
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -639,15 +618,10 @@ class MainWindow(QMainWindow):
             else:
                 self._reposition_overlays()
                 self.timeline.show()
-                self.hud.show()
         elif event.type() == QEvent.Type.ActivationChange:
-            # Keep the overlays from floating over OTHER apps when this
-            # window isn't the focused one (they're WindowStaysOnTopHint,
-            # which is otherwise global, not just "on top of this window").
             if self.isActiveWindow():
                 self._reposition_overlays()
                 self.timeline.show()
-                self.hud.show()
             else:
                 self.timeline.hide()
                 self.hud.hide()
@@ -683,18 +657,34 @@ class MainWindow(QMainWindow):
         self.timeline.raise_()
         self.hud.raise_()
 
+    def _volume_up(self):
+        self.volume_level = min(201, self.volume_level + 5)
+        self.audio.setVolume(min(1.0, self.volume_level / 100.0))
+        self._show_hud(f"Volume: {self.volume_level}%")
+
+    def _volume_down(self):
+        self.volume_level = max(0, self.volume_level - 5)
+        self.audio.setVolume(min(1.0, self.volume_level / 100.0))
+        self._show_hud(f"Volume: {self.volume_level}%")
+
+    def _show_hud(self, text: str):
+        self.hud.setText(text)
+        self.hud.adjustSize()
+        self.hud.show()
+        self._reposition_overlays()
+        self.hud_timer.start(1200)
+
+    def _fade_hud(self):
+        self.hud.hide()
+
     def _toggle_aspect_ratio(self):
         current_mode = self.video_widget.aspectRatioMode()
         if current_mode == Qt.AspectRatioMode.KeepAspectRatio:
             self.video_widget.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatioByExpanding)
-            self._show_hud("Aspect Ratio: Zoom / Fill (Full Screen)")
         elif current_mode == Qt.AspectRatioMode.KeepAspectRatioByExpanding:
             self.video_widget.setAspectRatioMode(Qt.AspectRatioMode.IgnoreAspectRatio)
-            self._show_hud("Aspect Ratio: Stretch")
         else:
             self.video_widget.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatio)
-            self._show_hud("Aspect Ratio: Fit (Black Bars)")
-        self._wake_ui()
 
     def _set_cursor_hidden(self, hide: bool):
         while QApplication.overrideCursor():
@@ -705,7 +695,6 @@ class MainWindow(QMainWindow):
             self.setCursor(self.blank_cursor)
             for w in self.findChildren(QWidget):
                 w.setCursor(self.blank_cursor)
-            # timeline/hud are no longer descendants (top-level windows), set explicitly
             self.timeline.setCursor(self.blank_cursor)
             self.hud.setCursor(self.blank_cursor)
         else:
@@ -731,6 +720,9 @@ class MainWindow(QMainWindow):
             QEvent.Type.KeyRelease,
             QEvent.Type.Wheel
         ):
+            if event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Space:
+                return super().eventFilter(watched, event)
+
             if event.type() == QEvent.Type.MouseMove:
                 pos = QCursor.pos()
                 if (pos - self.last_mouse_pos).manhattanLength() >= 3:
@@ -781,7 +773,6 @@ class MainWindow(QMainWindow):
         target = max(0, min(dur, cur_pos + delta_ms))
         self.player.setPosition(target)
         self.timeline.set_position(target)
-        self._show_hud(f"Seek: {self._format_ms(target)}")
         self._wake_ui()
 
     def dragEnterEvent(self, event: QDragEnterEvent):
@@ -812,8 +803,10 @@ class MainWindow(QMainWindow):
                 parsed_paths.append(conv)
 
         if parsed_paths:
-            self._handle_files_added(parsed_paths)
+            self.files_dropped.emit(parsed_paths)
             event.acceptProposedAction()
+            return
+        super().dropEvent(event)
 
     def _open_files_dialog(self):
         files, _ = QFileDialog.getOpenFileNames(
@@ -831,7 +824,6 @@ class MainWindow(QMainWindow):
             self.current_idx = 0
             self._load_current_clip()
         
-        self._show_hud(f"+{len(paths)} clip(s) added | Total: {len(self.clips)}")
         self._reposition_overlays()
         self._wake_ui()
 
@@ -939,11 +931,9 @@ class MainWindow(QMainWindow):
         if self.is_maximized_workarea:
             self.setGeometry(self.restore_geom)
             self.is_maximized_workarea = False
-            self._show_hud("Windowed Mode")
         else:
             self.restore_geom = self.geometry()
             self._fit_to_work_area()
-            self._show_hud("Maximized Mode")
         self._reposition_overlays()
         self._wake_ui()
 
@@ -953,7 +943,6 @@ class MainWindow(QMainWindow):
         else:
             self.title_bar.hide()
             self.showFullScreen()
-            self._show_hud("Fullscreen (Press ESC or F to exit)")
         self._reposition_overlays()
         self._wake_ui()
 
@@ -965,7 +954,6 @@ class MainWindow(QMainWindow):
                 self._fit_to_work_area()
             else:
                 self.setGeometry(self.restore_geom)
-            self._show_hud("Restored")
         self._reposition_overlays()
         self._wake_ui()
 
@@ -1006,6 +994,8 @@ class MainWindow(QMainWindow):
 
         menu.addAction("Seek -5 Min [Left Arrow]", self._seek_backward_5min)
         menu.addAction("Seek +5 Min [Right Arrow]", self._seek_forward_5min)
+        menu.addAction("Volume Up [Up Arrow]", self._volume_up)
+        menu.addAction("Volume Down [Down Arrow]", self._volume_down)
         menu.addSeparator()
 
         menu.addAction("Cycle Aspect Ratio (Fill / Stretch / Fit) [A]", self._toggle_aspect_ratio)
@@ -1035,7 +1025,6 @@ class MainWindow(QMainWindow):
             self.player.setSource(QUrl.fromLocalFile(clip.path))
             self.player.play()
             self._sync_clip_timeline_cuts()
-            self._update_status_hud()
 
     def _sync_clip_timeline_cuts(self):
         if 0 <= self.current_idx < len(self.clips):
@@ -1047,26 +1036,19 @@ class MainWindow(QMainWindow):
             return
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
             self.player.pause()
-            self._show_hud("Paused")
         else:
             self.player.play()
-            self._show_hud("Playing")
-        self._wake_ui()
 
     def _next_clip(self):
         if self.current_idx + 1 < len(self.clips):
             self.current_idx += 1
             self._load_current_clip()
-        else:
-            self._show_hud("Reached the last clip")
         self._wake_ui()
 
     def _prev_clip(self):
         if self.current_idx > 0:
             self.current_idx -= 1
             self._load_current_clip()
-        else:
-            self._show_hud("Already at the first clip")
         self._wake_ui()
 
     def _remove_current_clip(self):
@@ -1081,7 +1063,6 @@ class MainWindow(QMainWindow):
                 self.timeline.set_duration(0)
                 self.timeline.set_position(0)
                 self.timeline.set_cuts(0, 0)
-                self._show_hud("Playlist is empty")
         self._wake_ui()
 
     def _set_in_point(self):
@@ -1091,7 +1072,6 @@ class MainWindow(QMainWindow):
             if pos < clip.end_ms:
                 clip.start_ms = pos
                 self._sync_clip_timeline_cuts()
-                self._update_status_hud()
         self._wake_ui()
 
     def _set_out_point(self):
@@ -1101,7 +1081,6 @@ class MainWindow(QMainWindow):
             if pos > clip.start_ms:
                 clip.end_ms = pos
                 self._sync_clip_timeline_cuts()
-                self._update_status_hud()
         self._wake_ui()
 
     def _reset_cut(self):
@@ -1110,7 +1089,6 @@ class MainWindow(QMainWindow):
             clip.start_ms = 0
             clip.end_ms = clip.duration_ms
             self._sync_clip_timeline_cuts()
-            self._update_status_hud()
         self._wake_ui()
 
     def _on_duration_changed(self, duration):
@@ -1121,7 +1099,6 @@ class MainWindow(QMainWindow):
                 clip.duration_ms = duration
                 clip.end_ms = duration
                 self._sync_clip_timeline_cuts()
-                self._update_status_hud()
 
     def _on_position_changed(self, pos):
         self.timeline.set_position(pos)
@@ -1141,26 +1118,6 @@ class MainWindow(QMainWindow):
             return f"{h:02}:{m % 60:02}:{s % 60:02}"
         return f"{m:02}:{s % 60:02}"
 
-    def _update_status_hud(self):
-        if not (0 <= self.current_idx < len(self.clips)):
-            return
-        clip = self.clips[self.current_idx]
-        name = Path(clip.path).name
-        start_str = self._format_ms(clip.start_ms)
-        end_str = self._format_ms(clip.end_ms)
-        self._show_hud(f"[{self.current_idx + 1}/{len(self.clips)}] {name}  |  Cut: {start_str} - {end_str}")
-
-    def _show_hud(self, text: str):
-        self.hud.setText(text)
-        self.hud.adjustSize()
-        self.hud.show()
-        self._reposition_overlays()
-        self.hud_timer.start(2500)
-
-    def _fade_hud(self):
-        if self.clips:
-            self.hud.hide()
-
     def _export(self):
         if not self.clips:
             QMessageBox.warning(self, "Warning", "No video clips have been added.")
@@ -1171,13 +1128,10 @@ class MainWindow(QMainWindow):
             return
 
         self.player.pause()
-        self._show_hud("Exporting timeline...")
         QApplication.processEvents()
 
         try:
             VideoEngine.export_timeline(self.clips, out_path)
-            self._show_hud("Export completed successfully!")
             QMessageBox.information(self, "Success", "Video exported successfully.")
         except Exception as e:
             QMessageBox.critical(self, "Error", f"FFmpeg processing error: {e}")
-            self._show_hud("Export failed")
