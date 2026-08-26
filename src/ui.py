@@ -1,6 +1,8 @@
 import sys
 import os
 import re
+import struct
+import subprocess
 from urllib.parse import unquote
 from pathlib import Path
 from typing import List
@@ -52,6 +54,99 @@ def resolve_video_path(path_str: str) -> str:
         path_str = path_str.replace('/', '\\')
 
     return path_str
+
+
+def parse_mp4_duration_ms(filepath: str) -> int:
+    try:
+        with open(filepath, 'rb') as f:
+            while True:
+                header = f.read(8)
+                if len(header) < 8:
+                    break
+                size, name = struct.unpack('>I4s', header)
+                if size == 1:
+                    size_data = f.read(8)
+                    size = struct.unpack('>Q', size_data)[0]
+                    box_data_size = size - 16
+                elif size == 0:
+                    break
+                else:
+                    box_data_size = size - 8
+
+                if name == b'moov':
+                    moov_data = f.read(box_data_size)
+                    pos = 0
+                    while pos + 8 <= len(moov_data):
+                        csize, cname = struct.unpack('>I4s', moov_data[pos:pos+8])
+                        if csize == 0:
+                            csize = len(moov_data) - pos
+                        if cname == b'mvhd':
+                            mvhd_payload = moov_data[pos+8:pos+csize]
+                            version = mvhd_payload[0]
+                            if version == 0 and len(mvhd_payload) >= 20:
+                                timescale, duration = struct.unpack('>II', mvhd_payload[12:20])
+                            elif version == 1 and len(mvhd_payload) >= 32:
+                                timescale, duration = struct.unpack('>IQ', mvhd_payload[20:32])
+                            else:
+                                break
+                            if timescale > 0:
+                                return int((duration / timescale) * 1000)
+                            break
+                        pos += csize if csize > 0 else 8
+                    break
+                else:
+                    if box_data_size > 0:
+                        f.seek(box_data_size, 1)
+                    else:
+                        break
+    except Exception:
+        pass
+    return 0
+
+
+def probe_duration_ms(path_str: str) -> int:
+    if not path_str or not os.path.exists(path_str):
+        return 0
+
+    if path_str.lower().endswith(('.mp4', '.mov', '.m4v')):
+        dur = parse_mp4_duration_ms(path_str)
+        if dur > 0:
+            return dur
+
+    creation_flags = 0x08000000 if sys.platform == "win32" else 0
+
+    try:
+        cmd = [
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", path_str
+        ]
+        res = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=3, creationflags=creation_flags
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            val = float(res.stdout.strip())
+            return int(val * 1000)
+    except Exception:
+        pass
+
+    try:
+        cmd = ["ffmpeg", "-i", path_str]
+        res = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=3, creationflags=creation_flags
+        )
+        output = (res.stderr or "") + (res.stdout or "")
+        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", output)
+        if m:
+            hours = int(m.group(1))
+            mins = int(m.group(2))
+            secs = float(m.group(3))
+            return int((hours * 3600 + mins * 60 + secs) * 1000)
+    except Exception:
+        pass
+
+    return 0
 
 
 def make_blank_cursor() -> QCursor:
@@ -266,6 +361,8 @@ class GreekTimelineWidget(OverlayWindow):
         rel_x = max(0, min(x - pad, track_w))
         ratio = rel_x / track_w
         target_ms = int(ratio * self.duration_ms)
+        self.position_ms = target_ms
+        self.update()
         self.seek_requested.emit(target_ms)
 
     def _build_greek_wave(self, start_x: float, width: float, base_y: float, wave_w: float, wave_h: float) -> QPainterPath:
@@ -443,6 +540,7 @@ class MainWindow(QMainWindow):
 
         self.clips: List[VideoClip] = []
         self.current_idx = -1
+        self.pending_seek_pos = 0
         self.active_edge = Edge.NONE
         self.resizing = False
         self.drag_origin = QPoint()
@@ -556,6 +654,7 @@ class MainWindow(QMainWindow):
         self.timeline.seek_requested.connect(self._on_seek_requested)
         self.player.durationChanged.connect(self._on_duration_changed)
         self.player.positionChanged.connect(self._on_position_changed)
+        self.player.mediaStatusChanged.connect(self._on_media_status_changed)
 
     def _setup_idle_system(self):
         self.idle_timer = QTimer(self)
@@ -719,6 +818,10 @@ class MainWindow(QMainWindow):
         if not event.spontaneous():
             return super().eventFilter(watched, event)
 
+        if event.type() in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+            if event.key() == Qt.Key.Key_Space:
+                return super().eventFilter(watched, event)
+
         if event.type() in (
             QEvent.Type.MouseMove,
             QEvent.Type.MouseButtonPress,
@@ -727,9 +830,6 @@ class MainWindow(QMainWindow):
             QEvent.Type.KeyRelease,
             QEvent.Type.Wheel
         ):
-            if event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Space:
-                return super().eventFilter(watched, event)
-
             if event.type() == QEvent.Type.MouseMove:
                 pos = QCursor.pos()
                 if (pos - self.last_mouse_pos).manhattanLength() >= 3:
@@ -761,9 +861,42 @@ class MainWindow(QMainWindow):
             self.fade_anim.setEndValue(0.0)
             self.fade_anim.start()
 
-    def _on_seek_requested(self, pos: int):
-        self.player.setPosition(pos)
-        self.timeline.set_position(pos)
+    def _get_global_duration(self) -> int:
+        return sum(c.duration_ms for c in self.clips)
+
+    def _get_global_position(self) -> int:
+        if not self.clips or self.current_idx < 0:
+            return 0
+        accum = sum(self.clips[i].duration_ms for i in range(self.current_idx))
+        return accum + self.player.position()
+
+    def _update_global_timeline(self):
+        tot = self._get_global_duration()
+        cur = self._get_global_position()
+        self.timeline.set_duration(tot)
+        self.timeline.set_position(cur)
+
+    def _on_seek_requested(self, global_target_ms: int):
+        if not self.clips:
+            return
+        self.timeline.set_position(global_target_ms)
+        accum = 0
+        target_idx = len(self.clips) - 1
+        local_pos = 0
+        for i, clip in enumerate(self.clips):
+            dur = clip.duration_ms if clip.duration_ms > 0 else (self.player.duration() if i == self.current_idx else 0)
+            if accum + dur > global_target_ms or i == len(self.clips) - 1:
+                target_idx = i
+                local_pos = max(0, global_target_ms - accum)
+                break
+            accum += dur
+
+        if target_idx != self.current_idx:
+            self.current_idx = target_idx
+            self._load_current_clip(seek_pos=local_pos)
+        else:
+            self.player.setPosition(local_pos)
+        self._update_global_timeline()
         self._wake_ui()
 
     def _seek_backward_5min(self):
@@ -775,12 +908,10 @@ class MainWindow(QMainWindow):
     def _seek_relative(self, delta_ms: int):
         if not self.clips or self.current_idx < 0:
             return
-        cur_pos = self.player.position()
-        dur = self.player.duration()
+        cur_pos = self._get_global_position()
+        dur = self._get_global_duration()
         target = max(0, min(dur, cur_pos + delta_ms))
-        self.player.setPosition(target)
-        self.timeline.set_position(target)
-        self._wake_ui()
+        self._on_seek_requested(target)
 
     def dragEnterEvent(self, event: QDragEnterEvent):
         if event.mimeData().hasUrls() or event.mimeData().hasText() or event.mimeData().hasFormat("text/uri-list"):
@@ -814,12 +945,19 @@ class MainWindow(QMainWindow):
             return
         should_play = (len(self.clips) == 0 or self.current_idx < 0)
         for p in paths:
-            self.clips.append(VideoClip(p))
+            dur = probe_duration_ms(p)
+            clip = VideoClip(p)
+            if dur > 0:
+                clip.duration_ms = dur
+                clip.end_ms = dur
+            self.clips.append(clip)
 
         if should_play:
             self.current_idx = 0
             self._load_current_clip()
-        
+
+        self._update_global_timeline()
+        self._sync_clip_timeline_cuts()
         self._reposition_overlays()
         self._wake_ui()
 
@@ -1015,17 +1153,30 @@ class MainWindow(QMainWindow):
 
         menu.exec(event.globalPos())
 
-    def _load_current_clip(self):
+    def _load_current_clip(self, seek_pos: int = 0):
         if 0 <= self.current_idx < len(self.clips):
             clip = self.clips[self.current_idx]
+            self.pending_seek_pos = seek_pos
             self.player.setSource(QUrl.fromLocalFile(clip.path))
             self.player.play()
+            if seek_pos > 0:
+                self.player.setPosition(seek_pos)
             self._sync_clip_timeline_cuts()
+            self._update_global_timeline()
+
+    def _on_media_status_changed(self, status):
+        if status in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia):
+            if self.pending_seek_pos > 0:
+                self.player.setPosition(self.pending_seek_pos)
+                self.pending_seek_pos = 0
 
     def _sync_clip_timeline_cuts(self):
         if 0 <= self.current_idx < len(self.clips):
             clip = self.clips[self.current_idx]
-            self.timeline.set_cuts(clip.start_ms, clip.end_ms)
+            accum = sum(self.clips[i].duration_ms for i in range(self.current_idx))
+            in_global = accum + clip.start_ms if clip.start_ms > 0 else 0
+            out_global = accum + clip.end_ms if (clip.end_ms > 0 and clip.end_ms < clip.duration_ms) else 0
+            self.timeline.set_cuts(in_global, out_global)
 
     def _toggle_playback(self):
         if not self.clips:
@@ -1056,8 +1207,7 @@ class MainWindow(QMainWindow):
                 self._load_current_clip()
             else:
                 self.player.stop()
-                self.timeline.set_duration(0)
-                self.timeline.set_position(0)
+                self._update_global_timeline()
                 self.timeline.set_cuts(0, 0)
         self._wake_ui()
 
@@ -1088,16 +1238,20 @@ class MainWindow(QMainWindow):
         self._wake_ui()
 
     def _on_duration_changed(self, duration):
-        self.timeline.set_duration(duration)
         if 0 <= self.current_idx < len(self.clips):
             clip = self.clips[self.current_idx]
-            if clip.duration_ms == 0:
+            if clip.duration_ms == 0 or abs(clip.duration_ms - duration) > 200:
                 clip.duration_ms = duration
-                clip.end_ms = duration
+                if clip.end_ms == 0 or clip.end_ms > duration:
+                    clip.end_ms = duration
                 self._sync_clip_timeline_cuts()
+                self._update_global_timeline()
+
+        if self.pending_seek_pos > 0:
+            self.player.setPosition(self.pending_seek_pos)
+            self.pending_seek_pos = 0
 
     def _on_position_changed(self, pos):
-        self.timeline.set_position(pos)
         if 0 <= self.current_idx < len(self.clips):
             clip = self.clips[self.current_idx]
             if clip.end_ms > 0 and pos >= clip.end_ms:
@@ -1105,6 +1259,7 @@ class MainWindow(QMainWindow):
                     self._next_clip()
                 else:
                     self.player.setPosition(clip.start_ms)
+        self._update_global_timeline()
 
     def _format_ms(self, ms: int) -> str:
         s = max(0, ms // 1000)
