@@ -5,7 +5,8 @@ from pathlib import Path
 from typing import List
 from enum import Enum, auto
 from PyQt6.QtCore import (
-    Qt, QUrl, QTimer, pyqtSignal, QPoint, QRect, QObject, QEvent
+    Qt, QUrl, QTimer, pyqtSignal, QPoint, QRect, QObject, QEvent,
+    QPropertyAnimation, QEasingCurve
 )
 from PyQt6.QtGui import (
     QColor, QKeySequence, QShortcut, QMouseEvent, QDragEnterEvent,
@@ -14,7 +15,8 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QLabel, QPushButton, QFileDialog, QMessageBox, QMenu
+    QLabel, QPushButton, QFileDialog, QMessageBox, QMenu,
+    QGraphicsOpacityEffect
 )
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PyQt6.QtMultimediaWidgets import QVideoWidget
@@ -464,6 +466,15 @@ class MainWindow(QMainWindow):
         bottom_layout.addWidget(self.timeline)
         bottom_layout.addStretch(1)
 
+        self.opacity_effect = QGraphicsOpacityEffect(self.bottom_bar)
+        self.opacity_effect.setOpacity(1.0)
+        self.bottom_bar.setGraphicsEffect(self.opacity_effect)
+
+        self.fade_anim = QPropertyAnimation(self.opacity_effect, b"opacity")
+        self.fade_anim.setDuration(120)
+        self.fade_anim.setEasingCurve(QEasingCurve.Type.InOutQuad)
+        self.fade_anim.finished.connect(self._on_fade_finished)
+
         self.main_layout.addWidget(self.bottom_bar)
 
         self.hud = QLabel(self.video_widget)
@@ -514,7 +525,7 @@ class MainWindow(QMainWindow):
 
     def _setup_idle_system(self):
         self.idle_timer = QTimer(self)
-        self.idle_timer.setInterval(2000)
+        self.idle_timer.setInterval(1000)
         self.idle_timer.timeout.connect(self._on_idle_timeout)
         self.idle_timer.start()
 
@@ -532,6 +543,10 @@ class MainWindow(QMainWindow):
             for w in self.findChildren(QWidget):
                 w.unsetCursor()
             self.timeline.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+
+    def _on_fade_finished(self):
+        if self.is_idle and self.opacity_effect.opacity() == 0.0:
+            self._set_cursor_hidden(True)
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         if not event.spontaneous():
@@ -556,18 +571,24 @@ class MainWindow(QMainWindow):
         return super().eventFilter(watched, event)
 
     def _wake_ui(self):
-        if self.is_idle:
+        if self.is_idle or self.opacity_effect.opacity() < 1.0:
             self.is_idle = False
             self._set_cursor_hidden(False)
             self.bottom_bar.show()
+            self.fade_anim.stop()
+            self.fade_anim.setStartValue(self.opacity_effect.opacity())
+            self.fade_anim.setEndValue(1.0)
+            self.fade_anim.start()
 
-        self.idle_timer.start(2000)
+        self.idle_timer.start(1000)
 
     def _on_idle_timeout(self):
         if not self.is_idle:
             self.is_idle = True
-            self.bottom_bar.hide()
-            self._set_cursor_hidden(True)
+            self.fade_anim.stop()
+            self.fade_anim.setStartValue(self.opacity_effect.opacity())
+            self.fade_anim.setEndValue(0.0)
+            self.fade_anim.start()
 
     def _on_seek_requested(self, pos: int):
         self.player.setPosition(pos)
