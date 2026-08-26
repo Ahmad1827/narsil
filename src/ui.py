@@ -1,4 +1,5 @@
 import sys
+import os
 import re
 from pathlib import Path
 from typing import List
@@ -22,18 +23,24 @@ from src.models import VideoClip
 from src.engine import VideoEngine
 
 
-def convert_to_wsl_path(path_str: str) -> str:
+def resolve_video_path(path_str: str) -> str:
     path_str = path_str.strip().strip("'\"")
-    if path_str.startswith("file://"):
+    if path_str.startswith("file:///"):
+        path_str = path_str[8:]
+    elif path_str.startswith("file://"):
         path_str = path_str[7:]
-        if len(path_str) >= 3 and path_str[0] == '/' and path_str[2] == ':':
-            path_str = path_str[1:]
 
-    match = re.match(r'^([a-zA-Z]):[\\/](.*)', path_str)
-    if match:
-        drive = match.group(1).lower()
-        rest = match.group(2).replace('\\', '/')
-        return f"/mnt/{drive}/{rest}"
+    if sys.platform != "win32":
+        match = re.match(r'^([a-zA-Z]):[\\/](.*)', path_str)
+        if match:
+            drive = match.group(1).lower()
+            rest = match.group(2).replace('\\', '/')
+            return f"/mnt/{drive}/{rest}"
+    else:
+        if path_str.startswith('/') and len(path_str) >= 3 and path_str[2] == ':':
+            path_str = path_str[1:]
+        path_str = path_str.replace('/', '\\')
+
     return path_str
 
 
@@ -60,19 +67,20 @@ class CustomTitleBar(QWidget):
         super().__init__(parent)
         self.parent_window = parent
         self.drag_start_pos = QPoint()
-        self.setFixedHeight(36)
+        self.setFixedHeight(32)
         self.setStyleSheet("background-color: #06162a; border-bottom: 1px solid #144272;")
         
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(16, 0, 10, 0)
-        layout.setSpacing(8)
+        layout.setContentsMargins(14, 0, 8, 0)
+        layout.setSpacing(6)
 
-        self.title_label = QLabel("🏛 NARSIL")
+        self.title_label = QLabel("🏛  NARSIL")
         self.title_label.setStyleSheet("""
             background-color: transparent;
             color: #72efdd;
+            font-family: 'Consolas', 'Lucida Console', monospace;
+            font-size: 11px;
             font-weight: bold;
-            font-size: 13px;
             letter-spacing: 2px;
             border: none;
         """)
@@ -85,11 +93,12 @@ class CustomTitleBar(QWidget):
                 background-color: #0b223d;
                 color: #72efdd;
                 border: 1px solid #1b4965;
-                border-radius: 4px;
-                font-size: 11px;
+                border-radius: 2px;
+                font-family: 'Consolas', monospace;
+                font-size: 10px;
                 font-weight: bold;
-                width: 28px;
-                height: 22px;
+                width: 24px;
+                height: 18px;
             }
             QPushButton:hover {
                 background-color: #144272;
@@ -148,8 +157,8 @@ class GreekTimelineWidget(QWidget):
         self.cut_out_ms = 0
         self.is_dragging = False
         self.setMouseTracking(True)
-        self.setFixedHeight(48)
-        self.setFixedWidth(520)
+        self.setFixedHeight(36)
+        self.setFixedWidth(400)
 
     def set_position(self, pos: int):
         self.position_ms = pos
@@ -189,7 +198,7 @@ class GreekTimelineWidget(QWidget):
             event.accept()
 
     def _seek_from_pos(self, x: int):
-        pad = 64
+        pad = 52
         track_w = self.width() - (2 * pad)
         if track_w <= 0:
             return
@@ -247,7 +256,7 @@ class GreekTimelineWidget(QWidget):
         h = self.height()
 
         container_path = QPainterPath()
-        container_path.addRoundedRect(1, 1, w - 2, h - 2, 8, 8)
+        container_path.addRoundedRect(1, 1, w - 2, h - 2, 4, 4)
         
         grad = QLinearGradient(0, 0, w, h)
         grad.setColorAt(0.0, QColor("#06162a"))
@@ -257,7 +266,7 @@ class GreekTimelineWidget(QWidget):
 
         painter.strokePath(container_path, QPen(QColor("#64dfdf"), 1.2))
 
-        pad = 64
+        pad = 52
         track_w = w - (2 * pad)
         if track_w <= 0:
             return
@@ -265,22 +274,25 @@ class GreekTimelineWidget(QWidget):
         cur_text = self._format_time(self.position_ms)
         tot_text = self._format_time(self.duration_ms)
 
-        painter.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
-        painter.setPen(QColor("#72efdd"))
-        painter.drawText(QRect(8, 0, pad - 12, h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, cur_text)
-        painter.setPen(QColor("#e29578"))
-        painter.drawText(QRect(w - pad + 4, 0, pad - 12, h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, tot_text)
+        num_font = QFont("Consolas", 9, QFont.Weight.Bold)
+        num_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.5)
+        painter.setFont(num_font)
 
-        wave_w = 24.0
-        wave_h = 12.0
-        base_y = h - 14.0
+        painter.setPen(QColor("#72efdd"))
+        painter.drawText(QRect(6, 0, pad - 8, h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, cur_text)
+        painter.setPen(QColor("#e29578"))
+        painter.drawText(QRect(w - pad + 2, 0, pad - 8, h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, tot_text)
+
+        wave_w = 18.0
+        wave_h = 8.5
+        base_y = h - 10.0
 
         painter.setPen(QPen(QColor(20, 55, 95, 140), 1, Qt.PenStyle.DotLine))
-        painter.drawLine(pad, int(base_y - 12), pad + track_w, int(base_y - 12))
+        painter.drawLine(pad, int(base_y - 8), pad + track_w, int(base_y - 8))
         painter.drawLine(pad, int(base_y), pad + track_w, int(base_y))
 
         bg_wave = self._build_greek_wave(pad, track_w, base_y, wave_w, wave_h)
-        painter.strokePath(bg_wave, QPen(QColor("#143e68"), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.strokePath(bg_wave, QPen(QColor("#143e68"), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
 
         ratio = 0.0
         if self.duration_ms > 0:
@@ -296,29 +308,29 @@ class GreekTimelineWidget(QWidget):
             fg_grad.setColorAt(0.7, QColor("#64dfdf"))
             fg_grad.setColorAt(1.0, QColor("#72efdd"))
             
-            painter.strokePath(fg_wave, QPen(fg_grad, 2.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.strokePath(fg_wave, QPen(fg_grad, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
 
             head_x = pad + active_w
             painter.setBrush(QColor("#e76f51"))
             painter.setPen(QPen(QColor("#ffffff"), 1))
             
             pointer = QPainterPath()
-            pointer.moveTo(head_x, base_y - wave_h - 4)
-            pointer.lineTo(head_x + 4, base_y - wave_h + 3)
-            pointer.lineTo(head_x - 4, base_y - wave_h + 3)
+            pointer.moveTo(head_x, base_y - wave_h - 3)
+            pointer.lineTo(head_x + 3, base_y - wave_h + 2)
+            pointer.lineTo(head_x - 3, base_y - wave_h + 2)
             pointer.closeSubpath()
             painter.drawPath(pointer)
 
         if self.duration_ms > 0:
             if self.cut_in_ms > 0:
                 in_x = pad + int(track_w * (self.cut_in_ms / self.duration_ms))
-                painter.setPen(QPen(QColor("#e76f51"), 1.8, Qt.PenStyle.DashLine))
-                painter.drawLine(in_x, 6, in_x, h - 6)
+                painter.setPen(QPen(QColor("#e76f51"), 1.5, Qt.PenStyle.DashLine))
+                painter.drawLine(in_x, 4, in_x, h - 4)
 
             if self.cut_out_ms > 0 and self.cut_out_ms < self.duration_ms:
                 out_x = pad + int(track_w * (self.cut_out_ms / self.duration_ms))
-                painter.setPen(QPen(QColor("#f4a261"), 1.8, Qt.PenStyle.DashLine))
-                painter.drawLine(out_x, 6, out_x, h - 6)
+                painter.setPen(QPen(QColor("#f4a261"), 1.5, Qt.PenStyle.DashLine))
+                painter.drawLine(out_x, 4, out_x, h - 4)
 
 
 class VideoSurface(QVideoWidget):
@@ -373,7 +385,7 @@ class VideoSurface(QVideoWidget):
 
         parsed_paths = []
         for raw in raw_candidates:
-            conv = convert_to_wsl_path(raw)
+            conv = resolve_video_path(raw)
             if conv.lower().endswith(valid_exts):
                 parsed_paths.append(conv)
 
@@ -445,7 +457,7 @@ class MainWindow(QMainWindow):
         self.bottom_bar.setMouseTracking(True)
         self.bottom_bar.setStyleSheet("background-color: transparent;")
         bottom_layout = QHBoxLayout(self.bottom_bar)
-        bottom_layout.setContentsMargins(0, 8, 0, 8)
+        bottom_layout.setContentsMargins(0, 6, 0, 6)
 
         self.timeline = GreekTimelineWidget(self.bottom_bar)
         bottom_layout.addStretch(1)
@@ -460,12 +472,15 @@ class MainWindow(QMainWindow):
             background-color: rgba(3, 11, 20, 0.92);
             color: #64dfdf;
             border: 1px solid #184674;
-            border-radius: 4px;
-            padding: 6px 14px;
-            font-size: 13px;
+            border-radius: 2px;
+            padding: 5px 12px;
+            font-family: 'Consolas', 'Lucida Console', monospace;
+            font-size: 11px;
+            font-weight: bold;
+            letter-spacing: 1px;
         """)
         self.hud.setText("Drag & drop video files here (or press Ctrl+O)")
-        self.hud.move(20, 20)
+        self.hud.move(16, 16)
         self.hud.show()
 
         self.hud_timer = QTimer(self)
@@ -616,7 +631,7 @@ class MainWindow(QMainWindow):
 
         parsed_paths = []
         for raw in raw_candidates:
-            conv = convert_to_wsl_path(raw)
+            conv = resolve_video_path(raw)
             if conv.lower().endswith(valid_exts):
                 parsed_paths.append(conv)
 
@@ -785,7 +800,9 @@ class MainWindow(QMainWindow):
                 border: 1px solid #1b436e;
                 border-radius: 4px;
                 padding: 4px 0px;
-                font-size: 13px;
+                font-family: 'Consolas', monospace;
+                font-size: 11px;
+                font-weight: bold;
             }
             QMenu::item {
                 padding: 6px 20px;
