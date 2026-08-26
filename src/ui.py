@@ -64,23 +64,47 @@ class Edge(Enum):
     BOTTOM_RIGHT = auto()
 
 
+class OverlayWindow(QWidget):
+    """
+    Base class for widgets that must render ON TOP of a QVideoWidget.
+
+    QVideoWidget draws through a native child window under the hood, and
+    native child windows always paint above ordinary Qt-painted sibling
+    widgets regardless of raise_()/z-order. Making the overlay a separate,
+    frameless, always-on-top top-level window sidesteps that entirely: it
+    lives outside the main window's widget tree, so the video surface has
+    no way to cover it, and the video widget never has to be resized or
+    made aware that the overlay exists.
+    """
+
+    def __init__(self):
+        super().__init__(
+            None,
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+
+
 class CustomTitleBar(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.parent_window = parent
         self.drag_start_pos = QPoint()
-        self.setFixedHeight(32)
-        self.setStyleSheet("background-color: #06162a; border-bottom: 1px solid #144272;")
+        self.setFixedHeight(34)
         
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(14, 0, 8, 0)
+        layout.setContentsMargins(16, 0, 8, 0)
         layout.setSpacing(6)
 
         self.title_label = QLabel("🏛  NARSIL")
         self.title_label.setStyleSheet("""
             background-color: transparent;
             color: #72efdd;
-            font-family: 'Consolas', 'Lucida Console', monospace;
+            font-family: 'Consolas', 'Courier New', monospace;
             font-size: 11px;
             font-weight: bold;
             letter-spacing: 2px;
@@ -130,6 +154,17 @@ class CustomTitleBar(QWidget):
         self.btn_close.clicked.connect(self.parent_window.close)
         layout.addWidget(self.btn_close)
 
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        grad = QLinearGradient(0, 0, self.width(), self.height())
+        grad.setColorAt(0.0, QColor("#06162a"))
+        grad.setColorAt(0.5, QColor("#0a223f"))
+        grad.setColorAt(1.0, QColor("#113359"))
+        painter.fillRect(self.rect(), grad)
+
+        painter.setPen(QPen(QColor("#1b4965"), 1))
+        painter.drawLine(0, self.height() - 1, self.width(), self.height() - 1)
+
     def mousePressEvent(self, event: QMouseEvent):
         if event.button() == Qt.MouseButton.LeftButton and not self.parent_window.isFullScreen():
             self.drag_start_pos = event.globalPosition().toPoint() - self.parent_window.frameGeometry().topLeft()
@@ -148,19 +183,28 @@ class CustomTitleBar(QWidget):
             event.accept()
 
 
-class GreekTimelineWidget(QWidget):
+class GreekTimelineWidget(OverlayWindow):
     seek_requested = pyqtSignal(int)
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
+    def __init__(self, bounds_provider):
+        super().__init__()
+        # Callable returning the global QRect of the video/play area, used
+        # both to clamp manual dragging and to compute the default
+        # bottom-centered position.
+        self.bounds_provider = bounds_provider
+
         self.position_ms = 0
         self.duration_ms = 0
         self.cut_in_ms = 0
         self.cut_out_ms = 0
-        self.is_dragging = False
+        self.is_seeking = False
+        self.is_dragging_box = False
+        self.drag_offset = QPoint()
+        self.custom_moved = False
+        self.custom_offset = QPoint(0, 0)  # offset from bounds top-left, once manually moved
         self.setMouseTracking(True)
-        self.setFixedHeight(36)
-        self.setFixedWidth(400)
+        self.setFixedHeight(38)
+        self.setFixedWidth(420)
 
     def set_position(self, pos: int):
         self.position_ms = pos
@@ -184,23 +228,45 @@ class GreekTimelineWidget(QWidget):
         return f"{m:02}:{s % 60:02}"
 
     def mousePressEvent(self, event: QMouseEvent):
-        if event.button() == Qt.MouseButton.LeftButton and self.duration_ms > 0:
-            self.is_dragging = True
-            self._seek_from_pos(int(event.position().x()))
+        pad = 56
+        x = int(event.position().x())
+        if event.button() == Qt.MouseButton.LeftButton:
+            if pad <= x <= self.width() - pad and self.duration_ms > 0:
+                self.is_seeking = True
+                self._seek_from_pos(x)
+            else:
+                self.is_dragging_box = True
+                self.drag_offset = event.position().toPoint()
+            event.accept()
+        elif event.button() == Qt.MouseButton.RightButton:
+            self.is_dragging_box = True
+            self.drag_offset = event.position().toPoint()
             event.accept()
 
     def mouseMoveEvent(self, event: QMouseEvent):
-        if self.is_dragging and self.duration_ms > 0:
+        if self.is_seeking and self.duration_ms > 0:
             self._seek_from_pos(int(event.position().x()))
+            event.accept()
+        elif self.is_dragging_box:
+            self.custom_moved = True
+            bounds = self.bounds_provider()
+            g_pos = event.globalPosition().toPoint()
+            target_pos = g_pos - self.drag_offset  # desired top-left, in global coords
+            max_x = bounds.left() + max(0, bounds.width() - self.width())
+            max_y = bounds.top() + max(0, bounds.height() - self.height())
+            nx = max(bounds.left(), min(max_x, target_pos.x()))
+            ny = max(bounds.top(), min(max_y, target_pos.y()))
+            self.move(nx, ny)
+            self.custom_offset = QPoint(nx - bounds.left(), ny - bounds.top())
             event.accept()
 
     def mouseReleaseEvent(self, event: QMouseEvent):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.is_dragging = False
-            event.accept()
+        self.is_seeking = False
+        self.is_dragging_box = False
+        event.accept()
 
     def _seek_from_pos(self, x: int):
-        pad = 52
+        pad = 56
         track_w = self.width() - (2 * pad)
         if track_w <= 0:
             return
@@ -261,14 +327,14 @@ class GreekTimelineWidget(QWidget):
         container_path.addRoundedRect(1, 1, w - 2, h - 2, 4, 4)
         
         grad = QLinearGradient(0, 0, w, h)
-        grad.setColorAt(0.0, QColor("#06162a"))
-        grad.setColorAt(0.5, QColor("#0a223f"))
-        grad.setColorAt(1.0, QColor("#113359"))
+        grad.setColorAt(0.0, QColor(6, 22, 42, 245))
+        grad.setColorAt(0.5, QColor(10, 34, 63, 245))
+        grad.setColorAt(1.0, QColor(17, 51, 89, 245))
         painter.fillPath(container_path, grad)
 
         painter.strokePath(container_path, QPen(QColor("#64dfdf"), 1.2))
 
-        pad = 52
+        pad = 56
         track_w = w - (2 * pad)
         if track_w <= 0:
             return
@@ -283,7 +349,7 @@ class GreekTimelineWidget(QWidget):
         painter.setPen(QColor("#72efdd"))
         painter.drawText(QRect(6, 0, pad - 8, h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, cur_text)
         painter.setPen(QColor("#e29578"))
-        painter.drawText(QRect(w - pad + 2, 0, pad - 8, h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, tot_text)
+        painter.drawText(QRect(w - pad + 4, 0, pad - 8, h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, tot_text)
 
         wave_w = 18.0
         wave_h = 8.5
@@ -344,9 +410,19 @@ class VideoSurface(QVideoWidget):
         super().__init__(parent)
         self.setAcceptDrops(True)
         self.setMouseTracking(True)
+        self.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatio)
+        
+        self.click_timer = QTimer(self)
+        self.click_timer.setSingleShot(True)
+        self.click_timer.setInterval(220)
+        self.click_timer.timeout.connect(self._emit_single_click)
+
+    def _emit_single_click(self):
+        self.clicked.emit()
 
     def mouseDoubleClickEvent(self, event: QMouseEvent):
         if event.button() == Qt.MouseButton.LeftButton:
+            self.click_timer.stop()
             self.double_clicked.emit()
             event.accept()
         else:
@@ -354,7 +430,10 @@ class VideoSurface(QVideoWidget):
 
     def mousePressEvent(self, event: QMouseEvent):
         if event.button() == Qt.MouseButton.LeftButton:
-            self.clicked.emit()
+            if self.click_timer.isActive():
+                self.click_timer.stop()
+            else:
+                self.click_timer.start()
             event.accept()
         else:
             super().mousePressEvent(event)
@@ -399,7 +478,7 @@ class VideoSurface(QVideoWidget):
 
 
 class MainWindow(QMainWindow):
-    BORDER_SIZE = 8
+    BORDER_SIZE = 4
 
     def __init__(self):
         super().__init__()
@@ -437,47 +516,53 @@ class MainWindow(QMainWindow):
         if screen:
             self.setGeometry(screen.availableGeometry())
             self.is_maximized_workarea = True
+            self._reposition_overlays()
+
+    def _get_overlay_bounds(self) -> QRect:
+        """Global-coordinate rect of the play area, used to position/clamp the overlays."""
+        top_left = self.central_widget.mapToGlobal(QPoint(0, 0))
+        return QRect(top_left, self.central_widget.size())
 
     def _build_ui(self):
         self.central_widget = QWidget(self)
         self.central_widget.setMouseTracking(True)
         self.central_widget.setAcceptDrops(True)
         self.central_widget.setStyleSheet("background-color: #000000;")
-        
+        self.setCentralWidget(self.central_widget)
+
         self.main_layout = QVBoxLayout(self.central_widget)
-        self.main_layout.setContentsMargins(self.BORDER_SIZE, self.BORDER_SIZE, self.BORDER_SIZE, self.BORDER_SIZE)
+        self.main_layout.setContentsMargins(0, 0, 0, 0)
         self.main_layout.setSpacing(0)
 
         self.title_bar = CustomTitleBar(self)
         self.main_layout.addWidget(self.title_bar)
 
-        self.video_widget = VideoSurface(self)
+        self.video_widget = VideoSurface(self.central_widget)
         self.player.setVideoOutput(self.video_widget)
         self.main_layout.addWidget(self.video_widget, stretch=1)
 
-        self.bottom_bar = QWidget(self.central_widget)
-        self.bottom_bar.setMouseTracking(True)
-        self.bottom_bar.setStyleSheet("background-color: transparent;")
-        bottom_layout = QHBoxLayout(self.bottom_bar)
-        bottom_layout.setContentsMargins(0, 6, 0, 6)
+        # --- Overlays: real top-level windows, NOT children of central_widget. ---
+        # This is the key fix — see OverlayWindow's docstring. They are shown
+        # for the first time in showEvent(), once we can compute real geometry.
+        self.timeline = GreekTimelineWidget(self._get_overlay_bounds)
+        self.timeline_opacity = QGraphicsOpacityEffect(self.timeline)
+        self.timeline_opacity.setOpacity(1.0)
+        self.timeline.setGraphicsEffect(self.timeline_opacity)
 
-        self.timeline = GreekTimelineWidget(self.bottom_bar)
-        bottom_layout.addStretch(1)
-        bottom_layout.addWidget(self.timeline)
-        bottom_layout.addStretch(1)
-
-        self.opacity_effect = QGraphicsOpacityEffect(self.bottom_bar)
-        self.opacity_effect.setOpacity(1.0)
-        self.bottom_bar.setGraphicsEffect(self.opacity_effect)
-
-        self.fade_anim = QPropertyAnimation(self.opacity_effect, b"opacity")
+        self.fade_anim = QPropertyAnimation(self.timeline_opacity, b"opacity")
         self.fade_anim.setDuration(120)
         self.fade_anim.setEasingCurve(QEasingCurve.Type.InOutQuad)
         self.fade_anim.finished.connect(self._on_fade_finished)
 
-        self.main_layout.addWidget(self.bottom_bar)
-
-        self.hud = QLabel(self.video_widget)
+        self.hud = QLabel()
+        self.hud.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.hud.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.hud.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.hud.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.hud.setStyleSheet("""
             background-color: rgba(3, 11, 20, 0.92);
@@ -491,20 +576,18 @@ class MainWindow(QMainWindow):
             letter-spacing: 1px;
         """)
         self.hud.setText("Drag & drop video files here (or press Ctrl+O)")
-        self.hud.move(16, 16)
-        self.hud.show()
+        self.hud.adjustSize()
 
         self.hud_timer = QTimer(self)
         self.hud_timer.setSingleShot(True)
         self.hud_timer.timeout.connect(self._fade_hud)
-
-        self.setCentralWidget(self.central_widget)
 
     def _setup_shortcuts(self):
         QShortcut(QKeySequence(Qt.Key.Key_Space), self, self._toggle_playback)
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self.exit_fullscreen)
         QShortcut(QKeySequence("F"), self, self.toggle_fullscreen)
         QShortcut(QKeySequence("M"), self, self.toggle_maximize)
+        QShortcut(QKeySequence("A"), self, self._toggle_aspect_ratio)
         QShortcut(QKeySequence("Ctrl+O"), self, self._open_files_dialog)
         QShortcut(QKeySequence(Qt.Key.Key_Left), self, self._seek_backward_5min)
         QShortcut(QKeySequence(Qt.Key.Key_Right), self, self._seek_forward_5min)
@@ -529,6 +612,90 @@ class MainWindow(QMainWindow):
         self.idle_timer.timeout.connect(self._on_idle_timeout)
         self.idle_timer.start()
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._reposition_overlays()
+
+    def moveEvent(self, event):
+        # Overlays are separate top-level windows now, so they no longer
+        # move automatically with the main window — this keeps them synced.
+        super().moveEvent(event)
+        self._reposition_overlays()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._reposition_overlays()
+        if not self.timeline.isVisible():
+            self.timeline.show()
+        if not self.hud.isVisible():
+            self.hud.show()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            if self.windowState() & Qt.WindowState.WindowMinimized:
+                self.timeline.hide()
+                self.hud.hide()
+            else:
+                self._reposition_overlays()
+                self.timeline.show()
+                self.hud.show()
+        elif event.type() == QEvent.Type.ActivationChange:
+            # Keep the overlays from floating over OTHER apps when this
+            # window isn't the focused one (they're WindowStaysOnTopHint,
+            # which is otherwise global, not just "on top of this window").
+            if self.isActiveWindow():
+                self._reposition_overlays()
+                self.timeline.show()
+                self.hud.show()
+            else:
+                self.timeline.hide()
+                self.hud.hide()
+
+    def closeEvent(self, event):
+        self.timeline.close()
+        self.hud.close()
+        super().closeEvent(event)
+
+    def _reposition_overlays(self):
+        cw = self.central_widget.width()
+        ch = self.central_widget.height()
+        if cw <= 0 or ch <= 0:
+            return
+
+        bounds = self._get_overlay_bounds()
+
+        if not self.timeline.custom_moved:
+            tw = self.timeline.width()
+            th = self.timeline.height()
+            tx = bounds.left() + (cw - tw) // 2
+            ty = bounds.top() + max(0, ch - th - 24)
+            self.timeline.move(tx, ty)
+        else:
+            self.timeline.move(
+                bounds.left() + self.timeline.custom_offset.x(),
+                bounds.top() + self.timeline.custom_offset.y()
+            )
+
+        top_offset = self.title_bar.height() + 14 if not self.isFullScreen() else 16
+        self.hud.move(bounds.left() + 16, bounds.top() + top_offset)
+
+        self.timeline.raise_()
+        self.hud.raise_()
+
+    def _toggle_aspect_ratio(self):
+        current_mode = self.video_widget.aspectRatioMode()
+        if current_mode == Qt.AspectRatioMode.KeepAspectRatio:
+            self.video_widget.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatioByExpanding)
+            self._show_hud("Aspect Ratio: Zoom / Fill (Full Screen)")
+        elif current_mode == Qt.AspectRatioMode.KeepAspectRatioByExpanding:
+            self.video_widget.setAspectRatioMode(Qt.AspectRatioMode.IgnoreAspectRatio)
+            self._show_hud("Aspect Ratio: Stretch")
+        else:
+            self.video_widget.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatio)
+            self._show_hud("Aspect Ratio: Fit (Black Bars)")
+        self._wake_ui()
+
     def _set_cursor_hidden(self, hide: bool):
         while QApplication.overrideCursor():
             QApplication.restoreOverrideCursor()
@@ -538,14 +705,18 @@ class MainWindow(QMainWindow):
             self.setCursor(self.blank_cursor)
             for w in self.findChildren(QWidget):
                 w.setCursor(self.blank_cursor)
+            # timeline/hud are no longer descendants (top-level windows), set explicitly
+            self.timeline.setCursor(self.blank_cursor)
+            self.hud.setCursor(self.blank_cursor)
         else:
             self.unsetCursor()
             for w in self.findChildren(QWidget):
                 w.unsetCursor()
             self.timeline.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            self.hud.unsetCursor()
 
     def _on_fade_finished(self):
-        if self.is_idle and self.opacity_effect.opacity() == 0.0:
+        if self.is_idle and self.timeline_opacity.opacity() == 0.0:
             self._set_cursor_hidden(True)
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
@@ -571,12 +742,13 @@ class MainWindow(QMainWindow):
         return super().eventFilter(watched, event)
 
     def _wake_ui(self):
-        if self.is_idle or self.opacity_effect.opacity() < 1.0:
+        if self.is_idle or self.timeline_opacity.opacity() < 1.0:
             self.is_idle = False
             self._set_cursor_hidden(False)
-            self.bottom_bar.show()
+            self.timeline.raise_()
+            
             self.fade_anim.stop()
-            self.fade_anim.setStartValue(self.opacity_effect.opacity())
+            self.fade_anim.setStartValue(self.timeline_opacity.opacity())
             self.fade_anim.setEndValue(1.0)
             self.fade_anim.start()
 
@@ -586,7 +758,7 @@ class MainWindow(QMainWindow):
         if not self.is_idle:
             self.is_idle = True
             self.fade_anim.stop()
-            self.fade_anim.setStartValue(self.opacity_effect.opacity())
+            self.fade_anim.setStartValue(self.timeline_opacity.opacity())
             self.fade_anim.setEndValue(0.0)
             self.fade_anim.start()
 
@@ -611,23 +783,6 @@ class MainWindow(QMainWindow):
         self.timeline.set_position(target)
         self._show_hud(f"Seek: {self._format_ms(target)}")
         self._wake_ui()
-
-    def paintEvent(self, event):
-        if self.isFullScreen():
-            return
-        painter = QPainter(self)
-        w, h = self.width(), self.height()
-
-        grad = QLinearGradient(0, 0, w, h)
-        grad.setColorAt(0.0, QColor("#0d2e50"))
-        grad.setColorAt(0.5, QColor("#081b33"))
-        grad.setColorAt(1.0, QColor("#144272"))
-
-        painter.setPen(QPen(grad, 4))
-        painter.drawRect(2, 2, w - 4, h - 4)
-
-        painter.setPen(QPen(QColor(114, 239, 221, 140), 1))
-        painter.drawRect(5, 5, w - 10, h - 10)
 
     def dragEnterEvent(self, event: QDragEnterEvent):
         self._wake_ui()
@@ -677,6 +832,7 @@ class MainWindow(QMainWindow):
             self._load_current_clip()
         
         self._show_hud(f"+{len(paths)} clip(s) added | Total: {len(self.clips)}")
+        self._reposition_overlays()
         self._wake_ui()
 
     def _get_edge(self, pos: QPoint) -> Edge:
@@ -762,6 +918,7 @@ class MainWindow(QMainWindow):
                 h = max(min_h, h + dy)
 
             self.setGeometry(x, y, w, h)
+            self._reposition_overlays()
             event.accept()
         else:
             edge = self._get_edge(event.pos())
@@ -787,6 +944,7 @@ class MainWindow(QMainWindow):
             self.restore_geom = self.geometry()
             self._fit_to_work_area()
             self._show_hud("Maximized Mode")
+        self._reposition_overlays()
         self._wake_ui()
 
     def toggle_fullscreen(self):
@@ -794,21 +952,21 @@ class MainWindow(QMainWindow):
             self.exit_fullscreen()
         else:
             self.title_bar.hide()
-            self.main_layout.setContentsMargins(0, 0, 0, 0)
             self.showFullScreen()
-            self._show_hud("Fullscreen Mode (Double-click or ESC to restore)")
+            self._show_hud("Fullscreen (Press ESC or F to exit)")
+        self._reposition_overlays()
         self._wake_ui()
 
     def exit_fullscreen(self):
         if self.isFullScreen():
             self.title_bar.show()
-            self.main_layout.setContentsMargins(self.BORDER_SIZE, self.BORDER_SIZE, self.BORDER_SIZE, self.BORDER_SIZE)
             self.showNormal()
             if self.is_maximized_workarea:
                 self._fit_to_work_area()
             else:
                 self.setGeometry(self.restore_geom)
             self._show_hud("Restored")
+        self._reposition_overlays()
         self._wake_ui()
 
     def contextMenuEvent(self, event):
@@ -848,6 +1006,9 @@ class MainWindow(QMainWindow):
 
         menu.addAction("Seek -5 Min [Left Arrow]", self._seek_backward_5min)
         menu.addAction("Seek +5 Min [Right Arrow]", self._seek_forward_5min)
+        menu.addSeparator()
+
+        menu.addAction("Cycle Aspect Ratio (Fill / Stretch / Fit) [A]", self._toggle_aspect_ratio)
         menu.addSeparator()
 
         menu.addAction("Set Start (Cut In) [I]", self._set_in_point)
@@ -993,6 +1154,7 @@ class MainWindow(QMainWindow):
         self.hud.setText(text)
         self.hud.adjustSize()
         self.hud.show()
+        self._reposition_overlays()
         self.hud_timer.start(2500)
 
     def _fade_hud(self):
