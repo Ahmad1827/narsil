@@ -1,8 +1,9 @@
 import sys
+import re
 from pathlib import Path
 from typing import List
 from enum import Enum, auto
-from PyQt6.QtCore import Qt, QUrl, QTimer, pyqtSignal, QPoint, QRect
+from PyQt6.QtCore import Qt, QUrl, QTimer, pyqtSignal, QPoint, QRect, QObject, QEvent
 from PyQt6.QtGui import (
     QColor, QKeySequence, QShortcut, QMouseEvent, QDragEnterEvent,
     QDropEvent, QPainter, QLinearGradient, QPen, QCursor, QGuiApplication
@@ -16,6 +17,21 @@ from PyQt6.QtMultimediaWidgets import QVideoWidget
 
 from src.models import VideoClip
 from src.engine import VideoEngine
+
+
+def convert_to_wsl_path(path_str: str) -> str:
+    path_str = path_str.strip().strip("'\"")
+    if path_str.startswith("file://"):
+        path_str = path_str[7:]
+        if len(path_str) >= 3 and path_str[0] == '/' and path_str[2] == ':':
+            path_str = path_str[1:]
+
+    match = re.match(r'^([a-zA-Z]):[\\/](.*)', path_str)
+    if match:
+        drive = match.group(1).lower()
+        rest = match.group(2).replace('\\', '/')
+        return f"/mnt/{drive}/{rest}"
+    return path_str
 
 
 class Edge(Enum):
@@ -119,11 +135,6 @@ class CustomTitleBar(QWidget):
 class VideoSurface(QVideoWidget):
     double_clicked = pyqtSignal()
     clicked = pyqtSignal()
-    files_dropped = pyqtSignal(list)
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setAcceptDrops(True)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -138,34 +149,6 @@ class VideoSurface(QVideoWidget):
             event.accept()
         else:
             super().mousePressEvent(event)
-
-    def dragEnterEvent(self, event: QDragEnterEvent):
-        if event.mimeData().hasUrls():
-            event.acceptProposedAction()
-        else:
-            super().dragEnterEvent(event)
-
-    def dragMoveEvent(self, event):
-        if event.mimeData().hasUrls():
-            event.acceptProposedAction()
-        else:
-            super().dragMoveEvent(event)
-
-    def dropEvent(self, event: QDropEvent):
-        if event.mimeData().hasUrls():
-            valid_exts = ('.mp4', '.mkv', '.avi', '.mov', '.webm', '.m4v', '.wmv', '.flv')
-            paths = []
-            for url in event.mimeData().urls():
-                p = url.toLocalFile()
-                if not p and url.toString().startswith("file://"):
-                    p = url.toString().replace("file://", "")
-                if p and p.lower().endswith(valid_exts):
-                    paths.append(p)
-            if paths:
-                self.files_dropped.emit(paths)
-                event.acceptProposedAction()
-                return
-        super().dropEvent(event)
 
 
 class MainWindow(QMainWindow):
@@ -216,19 +199,23 @@ class MainWindow(QMainWindow):
 
         self.video_widget = VideoSurface(self)
         self.video_widget.setMouseTracking(True)
+        self.video_widget.setAcceptDrops(True)
         self.player.setVideoOutput(self.video_widget)
         self.main_layout.addWidget(self.video_widget, stretch=1)
 
+        self.video_widget.installEventFilter(self)
+
         self.hud = QLabel(self.video_widget)
+        self.hud.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.hud.setStyleSheet("""
-            background-color: rgba(5, 19, 41, 0.88);
+            background-color: rgba(5, 19, 41, 0.90);
             color: #64dfdf;
             border: 1px solid #144272;
             border-radius: 4px;
             padding: 6px 14px;
             font-size: 13px;
         """)
-        self.hud.setText("Drag & drop video files here")
+        self.hud.setText("Drag & drop video files here (or press Ctrl+O)")
         self.hud.move(20, 20)
         self.hud.show()
 
@@ -243,6 +230,7 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self.exit_fullscreen)
         QShortcut(QKeySequence("F"), self, self.toggle_fullscreen)
         QShortcut(QKeySequence("M"), self, self.toggle_maximize)
+        QShortcut(QKeySequence("Ctrl+O"), self, self._open_files_dialog)
         QShortcut(QKeySequence("I"), self, self._set_in_point)
         QShortcut(QKeySequence("O"), self, self._set_out_point)
         QShortcut(QKeySequence("R"), self, self._reset_cut)
@@ -253,7 +241,6 @@ class MainWindow(QMainWindow):
     def _bind_events(self):
         self.video_widget.double_clicked.connect(self.toggle_fullscreen)
         self.video_widget.clicked.connect(self._toggle_playback)
-        self.video_widget.files_dropped.connect(self._handle_files_dropped)
         self.player.durationChanged.connect(self._on_duration_changed)
         self.player.positionChanged.connect(self._on_position_changed)
 
@@ -273,6 +260,66 @@ class MainWindow(QMainWindow):
 
         painter.setPen(QPen(QColor(100, 223, 223, 140), 1))
         painter.drawRect(5, 5, w - 10, h - 10)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if event.type() in (QEvent.Type.DragEnter, QEvent.Type.DragMove):
+            event.accept()
+            return True
+        if event.type() == QEvent.Type.Drop:
+            self._process_drop_event(event)
+            return True
+        return super().eventFilter(watched, event)
+
+    def dragEnterEvent(self, event: QDragEnterEvent):
+        event.acceptProposedAction()
+
+    def dragMoveEvent(self, event):
+        event.acceptProposedAction()
+
+    def dropEvent(self, event: QDropEvent):
+        self._process_drop_event(event)
+
+    def _process_drop_event(self, event):
+        mime = event.mimeData()
+        valid_exts = ('.mp4', '.mkv', '.avi', '.mov', '.webm', '.m4v', '.wmv', '.flv')
+        raw_candidates = []
+
+        if mime.hasUrls():
+            for url in mime.urls():
+                raw = url.toLocalFile() or url.toString()
+                raw_candidates.append(raw)
+        
+        if mime.hasText():
+            for line in mime.text().splitlines():
+                raw_candidates.append(line.strip())
+
+        parsed_paths = []
+        for raw in raw_candidates:
+            conv = convert_to_wsl_path(raw)
+            if conv.lower().endswith(valid_exts):
+                parsed_paths.append(conv)
+
+        if parsed_paths:
+            self._handle_files_added(parsed_paths)
+            event.acceptProposedAction()
+
+    def _open_files_dialog(self):
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Select Video Files", "", "Videos (*.mp4 *.mkv *.avi *.mov *.webm *.m4v *.wmv *.flv)"
+        )
+        if files:
+            self._handle_files_added(files)
+
+    def _handle_files_added(self, paths: List[str]):
+        first_load = len(self.clips) == 0
+        for p in paths:
+            self.clips.append(VideoClip(p))
+
+        if first_load:
+            self.current_idx = 0
+            self._load_current_clip()
+        
+        self._show_hud(f"+{len(paths)} clip(s) added | Total: {len(self.clips)}")
 
     def _get_edge(self, pos: QPoint) -> Edge:
         if self.isFullScreen() or self.is_maximized_workarea:
@@ -377,7 +424,7 @@ class MainWindow(QMainWindow):
         else:
             self.restore_geom = self.geometry()
             self._fit_to_work_area()
-            self._show_hud("Maximized Mode (With Borders)")
+            self._show_hud("Maximized Mode")
 
     def toggle_fullscreen(self):
         if self.isFullScreen():
@@ -398,45 +445,6 @@ class MainWindow(QMainWindow):
             else:
                 self.setGeometry(self.restore_geom)
             self._show_hud("Restored")
-
-    def dragEnterEvent(self, event: QDragEnterEvent):
-        if event.mimeData().hasUrls():
-            event.acceptProposedAction()
-        else:
-            super().dragEnterEvent(event)
-
-    def dragMoveEvent(self, event):
-        if event.mimeData().hasUrls():
-            event.acceptProposedAction()
-        else:
-            super().dragMoveEvent(event)
-
-    def dropEvent(self, event: QDropEvent):
-        if event.mimeData().hasUrls():
-            valid_exts = ('.mp4', '.mkv', '.avi', '.mov', '.webm', '.m4v', '.wmv', '.flv')
-            paths = []
-            for url in event.mimeData().urls():
-                p = url.toLocalFile()
-                if not p and url.toString().startswith("file://"):
-                    p = url.toString().replace("file://", "")
-                if p and p.lower().endswith(valid_exts):
-                    paths.append(p)
-            if paths:
-                self._handle_files_dropped(paths)
-                event.acceptProposedAction()
-                return
-        super().dropEvent(event)
-
-    def _handle_files_dropped(self, paths: List[str]):
-        first_load = len(self.clips) == 0
-        for p in paths:
-            self.clips.append(VideoClip(p))
-
-        if first_load:
-            self.current_idx = 0
-            self._load_current_clip()
-        
-        self._show_hud(f"+{len(paths)} clip(s) added | Total: {len(self.clips)}")
 
     def contextMenuEvent(self, event):
         menu = QMenu(self)
@@ -463,8 +471,11 @@ class MainWindow(QMainWindow):
             }
         """)
 
+        menu.addAction("Add Video Files... [Ctrl+O]", self._open_files_dialog)
+        menu.addSeparator()
+
         is_playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
-        menu.addAction("Pause" if is_playing else "Play", self._toggle_playback)
+        menu.addAction("Pause" if is_playing else "Play [Space]", self._toggle_playback)
         menu.addSeparator()
 
         menu.addAction("Set Start (Cut In) [I]", self._set_in_point)
