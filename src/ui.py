@@ -3,10 +3,13 @@ import re
 from pathlib import Path
 from typing import List
 from enum import Enum, auto
-from PyQt6.QtCore import Qt, QUrl, QTimer, pyqtSignal, QPoint, QRect, QObject, QEvent
+from PyQt6.QtCore import (
+    Qt, QUrl, QTimer, pyqtSignal, QPoint, QRect, QObject, QEvent
+)
 from PyQt6.QtGui import (
     QColor, QKeySequence, QShortcut, QMouseEvent, QDragEnterEvent,
-    QDropEvent, QPainter, QLinearGradient, QPen, QCursor, QGuiApplication
+    QDropEvent, QPainter, QLinearGradient, QPen, QCursor, QGuiApplication,
+    QPainterPath, QFont, QBitmap
 )
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -34,6 +37,12 @@ def convert_to_wsl_path(path_str: str) -> str:
     return path_str
 
 
+def make_blank_cursor() -> QCursor:
+    bm = QBitmap(16, 16)
+    bm.clear()
+    return QCursor(bm, bm)
+
+
 class Edge(Enum):
     NONE = auto()
     LEFT = auto()
@@ -51,25 +60,33 @@ class CustomTitleBar(QWidget):
         super().__init__(parent)
         self.parent_window = parent
         self.drag_start_pos = QPoint()
-        self.setFixedHeight(34)
+        self.setFixedHeight(36)
+        self.setStyleSheet("background-color: #06162a; border-bottom: 1px solid #144272;")
         
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(12, 0, 8, 0)
+        layout.setContentsMargins(16, 0, 10, 0)
         layout.setSpacing(8)
 
-        self.title_label = QLabel("⚓ NARSIL")
-        self.title_label.setStyleSheet("color: #64dfdf; font-weight: bold; font-size: 12px; letter-spacing: 1px;")
+        self.title_label = QLabel("🏛 NARSIL")
+        self.title_label.setStyleSheet("""
+            background-color: transparent;
+            color: #72efdd;
+            font-weight: bold;
+            font-size: 13px;
+            letter-spacing: 2px;
+            border: none;
+        """)
         layout.addWidget(self.title_label)
 
         layout.addStretch()
 
         btn_style = """
             QPushButton {
-                background-color: transparent;
+                background-color: #0b223d;
                 color: #72efdd;
-                border: 1px solid transparent;
+                border: 1px solid #1b4965;
                 border-radius: 4px;
-                font-size: 12px;
+                font-size: 11px;
                 font-weight: bold;
                 width: 28px;
                 height: 22px;
@@ -102,18 +119,6 @@ class CustomTitleBar(QWidget):
         self.btn_close.clicked.connect(self.parent_window.close)
         layout.addWidget(self.btn_close)
 
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        grad = QLinearGradient(0, 0, self.width(), self.height())
-        grad.setColorAt(0.0, QColor("#051329"))
-        grad.setColorAt(0.5, QColor("#0d2538"))
-        grad.setColorAt(1.0, QColor("#144272"))
-        painter.fillRect(self.rect(), grad)
-
-        pen = QPen(QColor("#64dfdf"), 1)
-        painter.setPen(pen)
-        painter.drawLine(0, self.height() - 1, self.width(), self.height() - 1)
-
     def mousePressEvent(self, event: QMouseEvent):
         if event.button() == Qt.MouseButton.LeftButton and not self.parent_window.isFullScreen():
             self.drag_start_pos = event.globalPosition().toPoint() - self.parent_window.frameGeometry().topLeft()
@@ -132,9 +137,199 @@ class CustomTitleBar(QWidget):
             event.accept()
 
 
+class GreekTimelineWidget(QWidget):
+    seek_requested = pyqtSignal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.position_ms = 0
+        self.duration_ms = 0
+        self.cut_in_ms = 0
+        self.cut_out_ms = 0
+        self.is_dragging = False
+        self.setMouseTracking(True)
+        self.setFixedHeight(48)
+        self.setFixedWidth(520)
+
+    def set_position(self, pos: int):
+        self.position_ms = pos
+        self.update()
+
+    def set_duration(self, dur: int):
+        self.duration_ms = dur
+        self.update()
+
+    def set_cuts(self, cut_in: int, cut_out: int):
+        self.cut_in_ms = cut_in
+        self.cut_out_ms = cut_out
+        self.update()
+
+    def _format_time(self, ms: int) -> str:
+        s = max(0, ms // 1000)
+        m = s // 60
+        h = m // 60
+        if h > 0:
+            return f"{h:02}:{m % 60:02}:{s % 60:02}"
+        return f"{m:02}:{s % 60:02}"
+
+    def mousePressEvent(self, event: QMouseEvent):
+        if event.button() == Qt.MouseButton.LeftButton and self.duration_ms > 0:
+            self.is_dragging = True
+            self._seek_from_pos(int(event.position().x()))
+            event.accept()
+
+    def mouseMoveEvent(self, event: QMouseEvent):
+        if self.is_dragging and self.duration_ms > 0:
+            self._seek_from_pos(int(event.position().x()))
+            event.accept()
+
+    def mouseReleaseEvent(self, event: QMouseEvent):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.is_dragging = False
+            event.accept()
+
+    def _seek_from_pos(self, x: int):
+        pad = 64
+        track_w = self.width() - (2 * pad)
+        if track_w <= 0:
+            return
+        rel_x = max(0, min(x - pad, track_w))
+        ratio = rel_x / track_w
+        target_ms = int(ratio * self.duration_ms)
+        self.seek_requested.emit(target_ms)
+
+    def _build_greek_wave(self, start_x: float, width: float, base_y: float, wave_w: float, wave_h: float) -> QPainterPath:
+        path = QPainterPath()
+        if width <= 0:
+            return path
+
+        path.moveTo(start_x, base_y)
+        curr_x = start_x
+        end_x = start_x + width
+
+        while curr_x < end_x:
+            seg_w = min(wave_w, end_x - curr_x)
+            r = seg_w / wave_w
+            
+            c1x = curr_x + (wave_w * 0.32 * r)
+            c1y = base_y + (wave_h * 0.12)
+            c2x = curr_x + (wave_w * 0.62 * r)
+            c2y = base_y - (wave_h * 1.1)
+            cx = curr_x + (wave_w * 0.86 * r)
+            cy = base_y - (wave_h * 0.98)
+            path.cubicTo(c1x, c1y, c2x, c2y, cx, cy)
+
+            h1x = curr_x + (wave_w * 1.0 * r)
+            h1y = base_y - (wave_h * 0.88)
+            h2x = curr_x + (wave_w * 0.92 * r)
+            h2y = base_y - (wave_h * 0.32)
+            sx = curr_x + (wave_w * 0.76 * r)
+            sy = base_y - (wave_h * 0.38)
+            path.cubicTo(h1x, h1y, h2x, h2y, sx, sy)
+
+            rc1x = curr_x + (wave_w * 0.66 * r)
+            rc1y = base_y - (wave_h * 0.42)
+            rc2x = curr_x + (wave_w * 0.74 * r)
+            rc2y = base_y
+            tx = curr_x + seg_w
+            ty = base_y
+            path.cubicTo(rc1x, rc1y, rc2x, rc2y, tx, ty)
+
+            curr_x += wave_w
+
+        return path
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        w = self.width()
+        h = self.height()
+
+        container_path = QPainterPath()
+        container_path.addRoundedRect(1, 1, w - 2, h - 2, 8, 8)
+        
+        grad = QLinearGradient(0, 0, w, h)
+        grad.setColorAt(0.0, QColor("#06162a"))
+        grad.setColorAt(0.5, QColor("#0a223f"))
+        grad.setColorAt(1.0, QColor("#113359"))
+        painter.fillPath(container_path, grad)
+
+        painter.strokePath(container_path, QPen(QColor("#64dfdf"), 1.2))
+
+        pad = 64
+        track_w = w - (2 * pad)
+        if track_w <= 0:
+            return
+
+        cur_text = self._format_time(self.position_ms)
+        tot_text = self._format_time(self.duration_ms)
+
+        painter.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
+        painter.setPen(QColor("#72efdd"))
+        painter.drawText(QRect(8, 0, pad - 12, h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, cur_text)
+        painter.setPen(QColor("#e29578"))
+        painter.drawText(QRect(w - pad + 4, 0, pad - 12, h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, tot_text)
+
+        wave_w = 24.0
+        wave_h = 12.0
+        base_y = h - 14.0
+
+        painter.setPen(QPen(QColor(20, 55, 95, 140), 1, Qt.PenStyle.DotLine))
+        painter.drawLine(pad, int(base_y - 12), pad + track_w, int(base_y - 12))
+        painter.drawLine(pad, int(base_y), pad + track_w, int(base_y))
+
+        bg_wave = self._build_greek_wave(pad, track_w, base_y, wave_w, wave_h)
+        painter.strokePath(bg_wave, QPen(QColor("#143e68"), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+
+        ratio = 0.0
+        if self.duration_ms > 0:
+            ratio = max(0.0, min(1.0, self.position_ms / self.duration_ms))
+        
+        active_w = track_w * ratio
+
+        if active_w > 0:
+            fg_wave = self._build_greek_wave(pad, active_w, base_y, wave_w, wave_h)
+            
+            fg_grad = QLinearGradient(pad, 0, pad + track_w, 0)
+            fg_grad.setColorAt(0.0, QColor("#48cae4"))
+            fg_grad.setColorAt(0.7, QColor("#64dfdf"))
+            fg_grad.setColorAt(1.0, QColor("#72efdd"))
+            
+            painter.strokePath(fg_wave, QPen(fg_grad, 2.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+
+            head_x = pad + active_w
+            painter.setBrush(QColor("#e76f51"))
+            painter.setPen(QPen(QColor("#ffffff"), 1))
+            
+            pointer = QPainterPath()
+            pointer.moveTo(head_x, base_y - wave_h - 4)
+            pointer.lineTo(head_x + 4, base_y - wave_h + 3)
+            pointer.lineTo(head_x - 4, base_y - wave_h + 3)
+            pointer.closeSubpath()
+            painter.drawPath(pointer)
+
+        if self.duration_ms > 0:
+            if self.cut_in_ms > 0:
+                in_x = pad + int(track_w * (self.cut_in_ms / self.duration_ms))
+                painter.setPen(QPen(QColor("#e76f51"), 1.8, Qt.PenStyle.DashLine))
+                painter.drawLine(in_x, 6, in_x, h - 6)
+
+            if self.cut_out_ms > 0 and self.cut_out_ms < self.duration_ms:
+                out_x = pad + int(track_w * (self.cut_out_ms / self.duration_ms))
+                painter.setPen(QPen(QColor("#f4a261"), 1.8, Qt.PenStyle.DashLine))
+                painter.drawLine(out_x, 6, out_x, h - 6)
+
+
 class VideoSurface(QVideoWidget):
     double_clicked = pyqtSignal()
     clicked = pyqtSignal()
+    files_dropped = pyqtSignal(list)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self.setMouseTracking(True)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -149,6 +344,44 @@ class VideoSurface(QVideoWidget):
             event.accept()
         else:
             super().mousePressEvent(event)
+
+    def dragEnterEvent(self, event: QDragEnterEvent):
+        if event.mimeData().hasUrls() or event.mimeData().hasText():
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls() or event.mimeData().hasText():
+            event.acceptProposedAction()
+        else:
+            super().dragMoveEvent(event)
+
+    def dropEvent(self, event: QDropEvent):
+        mime = event.mimeData()
+        valid_exts = ('.mp4', '.mkv', '.avi', '.mov', '.webm', '.m4v', '.wmv', '.flv')
+        raw_candidates = []
+
+        if mime.hasUrls():
+            for url in mime.urls():
+                raw = url.toLocalFile() or url.toString()
+                raw_candidates.append(raw)
+        
+        if mime.hasText():
+            for line in mime.text().splitlines():
+                raw_candidates.append(line.strip())
+
+        parsed_paths = []
+        for raw in raw_candidates:
+            conv = convert_to_wsl_path(raw)
+            if conv.lower().endswith(valid_exts):
+                parsed_paths.append(conv)
+
+        if parsed_paths:
+            self.files_dropped.emit(parsed_paths)
+            event.acceptProposedAction()
+            return
+        super().dropEvent(event)
 
 
 class MainWindow(QMainWindow):
@@ -169,6 +402,9 @@ class MainWindow(QMainWindow):
         self.initial_geom = QRect()
         self.restore_geom = QRect(100, 100, 1024, 600)
         self.is_maximized_workarea = True
+        self.last_mouse_pos = QPoint()
+        self.is_idle = False
+        self.blank_cursor = make_blank_cursor()
 
         self.player = QMediaPlayer()
         self.audio = QAudioOutput()
@@ -177,7 +413,10 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._setup_shortcuts()
         self._bind_events()
+        self._setup_idle_system()
         self._fit_to_work_area()
+
+        QApplication.instance().installEventFilter(self)
 
     def _fit_to_work_area(self):
         screen = QGuiApplication.primaryScreen()
@@ -189,6 +428,7 @@ class MainWindow(QMainWindow):
         self.central_widget = QWidget(self)
         self.central_widget.setMouseTracking(True)
         self.central_widget.setAcceptDrops(True)
+        self.central_widget.setStyleSheet("background-color: #000000;")
         
         self.main_layout = QVBoxLayout(self.central_widget)
         self.main_layout.setContentsMargins(self.BORDER_SIZE, self.BORDER_SIZE, self.BORDER_SIZE, self.BORDER_SIZE)
@@ -198,19 +438,28 @@ class MainWindow(QMainWindow):
         self.main_layout.addWidget(self.title_bar)
 
         self.video_widget = VideoSurface(self)
-        self.video_widget.setMouseTracking(True)
-        self.video_widget.setAcceptDrops(True)
         self.player.setVideoOutput(self.video_widget)
         self.main_layout.addWidget(self.video_widget, stretch=1)
 
-        self.video_widget.installEventFilter(self)
+        self.bottom_bar = QWidget(self.central_widget)
+        self.bottom_bar.setMouseTracking(True)
+        self.bottom_bar.setStyleSheet("background-color: transparent;")
+        bottom_layout = QHBoxLayout(self.bottom_bar)
+        bottom_layout.setContentsMargins(0, 8, 0, 8)
+
+        self.timeline = GreekTimelineWidget(self.bottom_bar)
+        bottom_layout.addStretch(1)
+        bottom_layout.addWidget(self.timeline)
+        bottom_layout.addStretch(1)
+
+        self.main_layout.addWidget(self.bottom_bar)
 
         self.hud = QLabel(self.video_widget)
         self.hud.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.hud.setStyleSheet("""
-            background-color: rgba(5, 19, 41, 0.90);
+            background-color: rgba(3, 11, 20, 0.92);
             color: #64dfdf;
-            border: 1px solid #144272;
+            border: 1px solid #184674;
             border-radius: 4px;
             padding: 6px 14px;
             font-size: 13px;
@@ -231,6 +480,8 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("F"), self, self.toggle_fullscreen)
         QShortcut(QKeySequence("M"), self, self.toggle_maximize)
         QShortcut(QKeySequence("Ctrl+O"), self, self._open_files_dialog)
+        QShortcut(QKeySequence(Qt.Key.Key_Left), self, self._seek_backward_5min)
+        QShortcut(QKeySequence(Qt.Key.Key_Right), self, self._seek_forward_5min)
         QShortcut(QKeySequence("I"), self, self._set_in_point)
         QShortcut(QKeySequence("O"), self, self._set_out_point)
         QShortcut(QKeySequence("R"), self, self._reset_cut)
@@ -241,8 +492,89 @@ class MainWindow(QMainWindow):
     def _bind_events(self):
         self.video_widget.double_clicked.connect(self.toggle_fullscreen)
         self.video_widget.clicked.connect(self._toggle_playback)
+        self.video_widget.files_dropped.connect(self._handle_files_added)
+        self.timeline.seek_requested.connect(self._on_seek_requested)
         self.player.durationChanged.connect(self._on_duration_changed)
         self.player.positionChanged.connect(self._on_position_changed)
+
+    def _setup_idle_system(self):
+        self.idle_timer = QTimer(self)
+        self.idle_timer.setInterval(2000)
+        self.idle_timer.timeout.connect(self._on_idle_timeout)
+        self.idle_timer.start()
+
+    def _set_cursor_hidden(self, hide: bool):
+        while QApplication.overrideCursor():
+            QApplication.restoreOverrideCursor()
+
+        if hide:
+            QApplication.setOverrideCursor(self.blank_cursor)
+            self.setCursor(self.blank_cursor)
+            for w in self.findChildren(QWidget):
+                w.setCursor(self.blank_cursor)
+        else:
+            self.unsetCursor()
+            for w in self.findChildren(QWidget):
+                w.unsetCursor()
+            self.timeline.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if not event.spontaneous():
+            return super().eventFilter(watched, event)
+
+        if event.type() in (
+            QEvent.Type.MouseMove,
+            QEvent.Type.MouseButtonPress,
+            QEvent.Type.MouseButtonRelease,
+            QEvent.Type.KeyPress,
+            QEvent.Type.KeyRelease,
+            QEvent.Type.Wheel
+        ):
+            if event.type() == QEvent.Type.MouseMove:
+                pos = QCursor.pos()
+                if (pos - self.last_mouse_pos).manhattanLength() >= 3:
+                    self.last_mouse_pos = pos
+                    self._wake_ui()
+            else:
+                self._wake_ui()
+
+        return super().eventFilter(watched, event)
+
+    def _wake_ui(self):
+        if self.is_idle:
+            self.is_idle = False
+            self._set_cursor_hidden(False)
+            self.bottom_bar.show()
+
+        self.idle_timer.start(2000)
+
+    def _on_idle_timeout(self):
+        if not self.is_idle:
+            self.is_idle = True
+            self.bottom_bar.hide()
+            self._set_cursor_hidden(True)
+
+    def _on_seek_requested(self, pos: int):
+        self.player.setPosition(pos)
+        self.timeline.set_position(pos)
+        self._wake_ui()
+
+    def _seek_backward_5min(self):
+        self._seek_relative(-300000)
+
+    def _seek_forward_5min(self):
+        self._seek_relative(300000)
+
+    def _seek_relative(self, delta_ms: int):
+        if not self.clips or self.current_idx < 0:
+            return
+        cur_pos = self.player.position()
+        dur = self.player.duration()
+        target = max(0, min(dur, cur_pos + delta_ms))
+        self.player.setPosition(target)
+        self.timeline.set_position(target)
+        self._show_hud(f"Seek: {self._format_ms(target)}")
+        self._wake_ui()
 
     def paintEvent(self, event):
         if self.isFullScreen():
@@ -251,35 +583,24 @@ class MainWindow(QMainWindow):
         w, h = self.width(), self.height()
 
         grad = QLinearGradient(0, 0, w, h)
-        grad.setColorAt(0.0, QColor("#144272"))
-        grad.setColorAt(0.5, QColor("#0d2538"))
-        grad.setColorAt(1.0, QColor("#205295"))
+        grad.setColorAt(0.0, QColor("#0d2e50"))
+        grad.setColorAt(0.5, QColor("#081b33"))
+        grad.setColorAt(1.0, QColor("#144272"))
 
         painter.setPen(QPen(grad, 4))
         painter.drawRect(2, 2, w - 4, h - 4)
 
-        painter.setPen(QPen(QColor(100, 223, 223, 140), 1))
+        painter.setPen(QPen(QColor(114, 239, 221, 140), 1))
         painter.drawRect(5, 5, w - 10, h - 10)
 
-    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        if event.type() in (QEvent.Type.DragEnter, QEvent.Type.DragMove):
-            event.accept()
-            return True
-        if event.type() == QEvent.Type.Drop:
-            self._process_drop_event(event)
-            return True
-        return super().eventFilter(watched, event)
-
     def dragEnterEvent(self, event: QDragEnterEvent):
+        self._wake_ui()
         event.acceptProposedAction()
 
     def dragMoveEvent(self, event):
         event.acceptProposedAction()
 
     def dropEvent(self, event: QDropEvent):
-        self._process_drop_event(event)
-
-    def _process_drop_event(self, event):
         mime = event.mimeData()
         valid_exts = ('.mp4', '.mkv', '.avi', '.mov', '.webm', '.m4v', '.wmv', '.flv')
         raw_candidates = []
@@ -320,6 +641,7 @@ class MainWindow(QMainWindow):
             self._load_current_clip()
         
         self._show_hud(f"+{len(paths)} clip(s) added | Total: {len(self.clips)}")
+        self._wake_ui()
 
     def _get_edge(self, pos: QPoint) -> Edge:
         if self.isFullScreen() or self.is_maximized_workarea:
@@ -345,6 +667,8 @@ class MainWindow(QMainWindow):
         return Edge.NONE
 
     def _update_cursor(self, edge: Edge):
+        if self.is_idle:
+            return
         cursors = {
             Edge.LEFT: Qt.CursorShape.SizeHorCursor,
             Edge.RIGHT: Qt.CursorShape.SizeHorCursor,
@@ -359,6 +683,7 @@ class MainWindow(QMainWindow):
         self.setCursor(QCursor(cursors[edge]))
 
     def mousePressEvent(self, event: QMouseEvent):
+        self._wake_ui()
         if event.button() == Qt.MouseButton.LeftButton and not self.isFullScreen() and not self.is_maximized_workarea:
             edge = self._get_edge(event.pos())
             if edge != Edge.NONE:
@@ -371,6 +696,7 @@ class MainWindow(QMainWindow):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent):
+        self._wake_ui()
         if self.resizing and not self.isFullScreen() and not self.is_maximized_workarea:
             cur_pos = event.globalPosition().toPoint()
             dx = cur_pos.x() - self.drag_origin.x()
@@ -425,6 +751,7 @@ class MainWindow(QMainWindow):
             self.restore_geom = self.geometry()
             self._fit_to_work_area()
             self._show_hud("Maximized Mode")
+        self._wake_ui()
 
     def toggle_fullscreen(self):
         if self.isFullScreen():
@@ -434,6 +761,7 @@ class MainWindow(QMainWindow):
             self.main_layout.setContentsMargins(0, 0, 0, 0)
             self.showFullScreen()
             self._show_hud("Fullscreen Mode (Double-click or ESC to restore)")
+        self._wake_ui()
 
     def exit_fullscreen(self):
         if self.isFullScreen():
@@ -445,14 +773,16 @@ class MainWindow(QMainWindow):
             else:
                 self.setGeometry(self.restore_geom)
             self._show_hud("Restored")
+        self._wake_ui()
 
     def contextMenuEvent(self, event):
+        self._wake_ui()
         menu = QMenu(self)
         menu.setStyleSheet("""
             QMenu {
-                background-color: #07192f;
+                background-color: #040f1e;
                 color: #e0f2fe;
-                border: 1px solid #144272;
+                border: 1px solid #1b436e;
                 border-radius: 4px;
                 padding: 4px 0px;
                 font-size: 13px;
@@ -461,12 +791,12 @@ class MainWindow(QMainWindow):
                 padding: 6px 20px;
             }
             QMenu::item:selected {
-                background-color: #144272;
-                color: #64dfdf;
+                background-color: #113254;
+                color: #72efdd;
             }
             QMenu::separator {
                 height: 1px;
-                background-color: #144272;
+                background-color: #1b436e;
                 margin: 4px 6px;
             }
         """)
@@ -476,6 +806,10 @@ class MainWindow(QMainWindow):
 
         is_playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
         menu.addAction("Pause" if is_playing else "Play [Space]", self._toggle_playback)
+        menu.addSeparator()
+
+        menu.addAction("Seek -5 Min [Left Arrow]", self._seek_backward_5min)
+        menu.addAction("Seek +5 Min [Right Arrow]", self._seek_forward_5min)
         menu.addSeparator()
 
         menu.addAction("Set Start (Cut In) [I]", self._set_in_point)
@@ -501,7 +835,13 @@ class MainWindow(QMainWindow):
             clip = self.clips[self.current_idx]
             self.player.setSource(QUrl.fromLocalFile(clip.path))
             self.player.play()
+            self._sync_clip_timeline_cuts()
             self._update_status_hud()
+
+    def _sync_clip_timeline_cuts(self):
+        if 0 <= self.current_idx < len(self.clips):
+            clip = self.clips[self.current_idx]
+            self.timeline.set_cuts(clip.start_ms, clip.end_ms)
 
     def _toggle_playback(self):
         if not self.clips:
@@ -512,6 +852,7 @@ class MainWindow(QMainWindow):
         else:
             self.player.play()
             self._show_hud("Playing")
+        self._wake_ui()
 
     def _next_clip(self):
         if self.current_idx + 1 < len(self.clips):
@@ -519,6 +860,7 @@ class MainWindow(QMainWindow):
             self._load_current_clip()
         else:
             self._show_hud("Reached the last clip")
+        self._wake_ui()
 
     def _prev_clip(self):
         if self.current_idx > 0:
@@ -526,6 +868,7 @@ class MainWindow(QMainWindow):
             self._load_current_clip()
         else:
             self._show_hud("Already at the first clip")
+        self._wake_ui()
 
     def _remove_current_clip(self):
         if 0 <= self.current_idx < len(self.clips):
@@ -536,7 +879,11 @@ class MainWindow(QMainWindow):
                 self._load_current_clip()
             else:
                 self.player.stop()
+                self.timeline.set_duration(0)
+                self.timeline.set_position(0)
+                self.timeline.set_cuts(0, 0)
                 self._show_hud("Playlist is empty")
+        self._wake_ui()
 
     def _set_in_point(self):
         if 0 <= self.current_idx < len(self.clips):
@@ -544,7 +891,9 @@ class MainWindow(QMainWindow):
             clip = self.clips[self.current_idx]
             if pos < clip.end_ms:
                 clip.start_ms = pos
+                self._sync_clip_timeline_cuts()
                 self._update_status_hud()
+        self._wake_ui()
 
     def _set_out_point(self):
         if 0 <= self.current_idx < len(self.clips):
@@ -552,24 +901,31 @@ class MainWindow(QMainWindow):
             clip = self.clips[self.current_idx]
             if pos > clip.start_ms:
                 clip.end_ms = pos
+                self._sync_clip_timeline_cuts()
                 self._update_status_hud()
+        self._wake_ui()
 
     def _reset_cut(self):
         if 0 <= self.current_idx < len(self.clips):
             clip = self.clips[self.current_idx]
             clip.start_ms = 0
             clip.end_ms = clip.duration_ms
+            self._sync_clip_timeline_cuts()
             self._update_status_hud()
+        self._wake_ui()
 
     def _on_duration_changed(self, duration):
+        self.timeline.set_duration(duration)
         if 0 <= self.current_idx < len(self.clips):
             clip = self.clips[self.current_idx]
             if clip.duration_ms == 0:
                 clip.duration_ms = duration
                 clip.end_ms = duration
+                self._sync_clip_timeline_cuts()
                 self._update_status_hud()
 
     def _on_position_changed(self, pos):
+        self.timeline.set_position(pos)
         if 0 <= self.current_idx < len(self.clips):
             clip = self.clips[self.current_idx]
             if clip.end_ms > 0 and pos >= clip.end_ms:
@@ -579,8 +935,12 @@ class MainWindow(QMainWindow):
                     self.player.setPosition(clip.start_ms)
 
     def _format_ms(self, ms: int) -> str:
-        s = ms // 1000
-        return f"{s // 60:02}:{s % 60:02}"
+        s = max(0, ms // 1000)
+        m = s // 60
+        h = m // 60
+        if h > 0:
+            return f"{h:02}:{m % 60:02}:{s % 60:02}"
+        return f"{m:02}:{s % 60:02}"
 
     def _update_status_hud(self):
         if not (0 <= self.current_idx < len(self.clips)):
