@@ -1,15 +1,18 @@
 import sys
 import os
 import re
+import json
 import struct
+import hashlib
 import subprocess
+import traceback
 from urllib.parse import unquote
 from pathlib import Path
-from typing import List
+from typing import List, Dict, Any
 from enum import Enum, auto
 from PyQt6.QtCore import (
     Qt, QUrl, QTimer, pyqtSignal, QPoint, QRect, QObject, QEvent,
-    QPropertyAnimation, QEasingCurve
+    QPropertyAnimation, QEasingCurve, QThread
 )
 from PyQt6.QtGui import (
     QColor, QKeySequence, QShortcut, QMouseEvent, QDragEnterEvent,
@@ -26,6 +29,12 @@ from PyQt6.QtMultimediaWidgets import QVideoWidget
 
 from src.models import VideoClip
 from src.engine import VideoEngine
+
+try:
+    from faster_whisper import WhisperModel
+    HAS_WHISPER = True
+except ImportError:
+    HAS_WHISPER = False
 
 
 def resolve_video_path(path_str: str) -> str:
@@ -54,6 +63,89 @@ def resolve_video_path(path_str: str) -> str:
         path_str = path_str.replace('/', '\\')
 
     return path_str
+
+
+def get_subtitle_cache_path(video_path: str) -> Path:
+    cache_dir = Path.home() / ".cache" / "narsil_subs"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    norm_path = os.path.abspath(video_path).lower()
+    h = hashlib.sha256(norm_path.encode('utf-8')).hexdigest()
+    return cache_dir / f"{h}.json"
+
+
+def load_cached_subtitles(video_path: str) -> List[Dict[str, Any]]:
+    cp = get_subtitle_cache_path(video_path)
+    if cp.exists():
+        try:
+            with open(cp, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return []
+
+
+def save_cached_subtitles(video_path: str, subs: List[Dict[str, Any]]):
+    cp = get_subtitle_cache_path(video_path)
+    try:
+        with open(cp, 'w', encoding='utf-8') as f:
+            json.dump(subs, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def parse_srt_time(time_str: str) -> int:
+    time_str = time_str.strip().replace(',', '.')
+    parts = time_str.split(':')
+    if len(parts) == 3:
+        h = int(parts[0])
+        m = int(parts[1])
+        s = float(parts[2])
+        return int((h * 3600 + m * 60 + s) * 1000)
+    return 0
+
+
+def parse_subtitle_file(file_path: str) -> List[Dict[str, Any]]:
+    path = Path(file_path)
+    if not path.exists():
+        return []
+
+    if path.suffix.lower() == '.json':
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    return data
+        except Exception:
+            return []
+
+    subs = []
+    try:
+        with open(path, 'r', encoding='utf-8', errors='ignore') as f:
+            content = f.read()
+
+        blocks = re.split(r'\n\s*\n', content.strip())
+        for block in blocks:
+            lines = [line.strip() for line in block.splitlines() if line.strip()]
+            if not lines:
+                continue
+            time_line_idx = -1
+            for i, line in enumerate(lines):
+                if '-->' in line:
+                    time_line_idx = i
+                    break
+            if time_line_idx != -1:
+                time_parts = lines[time_line_idx].split('-->')
+                if len(time_parts) == 2:
+                    start_ms = parse_srt_time(time_parts[0])
+                    end_ms = parse_srt_time(time_parts[1].split()[0])
+                    text = " ".join(lines[time_line_idx + 1:])
+                    text = re.sub(r'<[^>]+>', '', text).strip()
+                    if text:
+                        subs.append({"start": start_ms, "end": end_ms, "text": text})
+    except Exception:
+        pass
+
+    return subs
 
 
 def parse_mp4_duration_ms(filepath: str) -> int:
@@ -155,6 +247,48 @@ def make_blank_cursor() -> QCursor:
     return QCursor(bm, bm)
 
 
+class SubtitleWorker(QThread):
+    status_updated = pyqtSignal(str, str)
+    segment_ready = pyqtSignal(str, dict)
+    finished = pyqtSignal(str, list, str)
+
+    def __init__(self, video_path: str):
+        super().__init__()
+        self.video_path = video_path
+
+    def run(self):
+        if not HAS_WHISPER:
+            self.finished.emit(self.video_path, [], "faster-whisper is not installed.")
+            return
+
+        try:
+            self.status_updated.emit(self.video_path, "Loading AI model...")
+            model = WhisperModel("base", device="cpu", compute_type="int8")
+            self.status_updated.emit(self.video_path, "Transcribing speech...")
+            segments, info = model.transcribe(self.video_path, beam_size=1, vad_filter=True)
+            results = []
+            total_duration = info.duration if info and info.duration else 1.0
+
+            for s in segments:
+                text_clean = s.text.strip()
+                if text_clean:
+                    item = {
+                        "start": int(s.start * 1000),
+                        "end": int(s.end * 1000),
+                        "text": text_clean
+                    }
+                    results.append(item)
+                    self.segment_ready.emit(self.video_path, item)
+                    pct = min(99, int((s.end / total_duration) * 100))
+                    self.status_updated.emit(self.video_path, f"Transcribing ({pct}%)...")
+
+            save_cached_subtitles(self.video_path, results)
+            self.finished.emit(self.video_path, results, "")
+        except Exception as e:
+            traceback.print_exc()
+            self.finished.emit(self.video_path, [], str(e))
+
+
 class Edge(Enum):
     NONE = auto()
     LEFT = auto()
@@ -178,6 +312,52 @@ class OverlayWindow(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+
+
+class SubtitleOverlay(OverlayWindow):
+    def __init__(self):
+        super().__init__()
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.layout = QVBoxLayout(self)
+        self.layout.setContentsMargins(0, 0, 0, 0)
+        self.label = QLabel(self)
+        self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.label.setWordWrap(True)
+        self.label.setStyleSheet("""
+            QLabel {
+                background-color: rgba(4, 15, 30, 0.90);
+                color: #ffffff;
+                border: 1px solid #1b4965;
+                border-radius: 4px;
+                padding: 6px 14px;
+                font-family: 'Segoe UI', 'Arial', sans-serif;
+                font-size: 15px;
+                font-weight: bold;
+                letter-spacing: 0.5px;
+            }
+        """)
+        self.layout.addWidget(self.label)
+        self.current_text = ""
+        self.enabled = True
+        self.hide()
+
+    def set_text(self, text: str):
+        if not self.enabled:
+            if self.isVisible():
+                self.hide()
+            return
+
+        text = text.strip()
+        if text == self.current_text and self.isVisible():
+            return
+
+        self.current_text = text
+        if text:
+            self.label.setText(text)
+            self.adjustSize()
+            self.show()
+        else:
+            self.hide()
 
 
 class CustomTitleBar(QWidget):
@@ -552,6 +732,10 @@ class MainWindow(QMainWindow):
         self.blank_cursor = make_blank_cursor()
         self.volume_level = 100
 
+        self.subtitles: Dict[str, List[Dict[str, Any]]] = {}
+        self.sub_queue: List[str] = []
+        self.active_sub_worker = None
+
         self.player = QMediaPlayer()
         self.audio = QAudioOutput()
         self.player.setAudioOutput(self.audio)
@@ -603,6 +787,8 @@ class MainWindow(QMainWindow):
         self.fade_anim.setDuration(120)
         self.fade_anim.setEasingCurve(QEasingCurve.Type.InOutQuad)
         self.fade_anim.finished.connect(self._on_fade_finished)
+
+        self.subtitle_overlay = SubtitleOverlay()
 
         self.hud = QLabel()
         self.hud.setWindowFlags(
@@ -682,6 +868,7 @@ class MainWindow(QMainWindow):
             if self.windowState() & Qt.WindowState.WindowMinimized:
                 self.timeline.hide()
                 self.hud.hide()
+                self.subtitle_overlay.hide()
             else:
                 self._reposition_overlays()
                 self.timeline.show()
@@ -692,10 +879,12 @@ class MainWindow(QMainWindow):
             else:
                 self.timeline.hide()
                 self.hud.hide()
+                self.subtitle_overlay.hide()
 
     def closeEvent(self, event):
         self.timeline.close()
         self.hud.close()
+        self.subtitle_overlay.close()
         super().closeEvent(event)
 
     def _reposition_overlays(self):
@@ -721,7 +910,15 @@ class MainWindow(QMainWindow):
         top_offset = self.title_bar.height() + 14 if not self.isFullScreen() else 16
         self.hud.move(bounds.left() + 16, bounds.top() + top_offset)
 
+        if self.subtitle_overlay.isVisible():
+            sw = self.subtitle_overlay.width()
+            sh = self.subtitle_overlay.height()
+            sx = bounds.left() + (cw - sw) // 2
+            sy = bounds.top() + max(0, ch - sh - 75)
+            self.subtitle_overlay.move(sx, sy)
+
         self.timeline.raise_()
+        self.subtitle_overlay.raise_()
         self.hud.raise_()
 
     def _volume_up(self):
@@ -739,7 +936,7 @@ class MainWindow(QMainWindow):
         self.hud.adjustSize()
         self.hud.show()
         self._reposition_overlays()
-        self.hud_timer.start(1200)
+        self.hud_timer.start(2500)
 
     def _fade_hud(self):
         self.hud.hide()
@@ -952,14 +1149,125 @@ class MainWindow(QMainWindow):
                 clip.end_ms = dur
             self.clips.append(clip)
 
+            cached = load_cached_subtitles(p)
+            if cached:
+                self.subtitles[p] = cached
+            else:
+                if p not in self.sub_queue:
+                    self.sub_queue.append(p)
+
         if should_play:
             self.current_idx = 0
             self._load_current_clip()
 
         self._update_global_timeline()
         self._sync_clip_timeline_cuts()
+        self._start_next_subtitle_job()
         self._reposition_overlays()
         self._wake_ui()
+
+    def _load_subtitle_dialog(self):
+        if not (0 <= self.current_idx < len(self.clips)):
+            return
+        file_path, _ = QFileDialog.getOpenFileName(
+            self, "Select Subtitle File", "", "Subtitles (*.srt *.vtt *.json);;All Files (*.*)"
+        )
+        if file_path:
+            parsed = parse_subtitle_file(file_path)
+            if parsed:
+                cur_clip_path = self.clips[self.current_idx].path
+                self.subtitles[cur_clip_path] = parsed
+                save_cached_subtitles(cur_clip_path, parsed)
+                self._show_hud("Subtitles Loaded")
+                self._refresh_current_subtitle_display()
+            else:
+                self._show_hud("Failed to parse subtitle file")
+
+    def _generate_subtitles_for_current(self):
+        if not (0 <= self.current_idx < len(self.clips)):
+            return
+        if not HAS_WHISPER:
+            self._show_hud("Error: faster-whisper not installed")
+            return
+        cur_clip_path = self.clips[self.current_idx].path
+        if cur_clip_path in self.sub_queue:
+            self.sub_queue.remove(cur_clip_path)
+        self.sub_queue.insert(0, cur_clip_path)
+        self._show_hud("AI Subtitles: Starting...")
+        self._start_next_subtitle_job(force=True)
+
+    def _toggle_subtitles(self):
+        self.subtitle_overlay.enabled = not self.subtitle_overlay.enabled
+        status = "ON" if self.subtitle_overlay.enabled else "OFF"
+        if not self.subtitle_overlay.enabled:
+            self.subtitle_overlay.hide()
+        else:
+            self._refresh_current_subtitle_display()
+        self._show_hud(f"Subtitles: {status}")
+
+    def _start_next_subtitle_job(self, force: bool = False):
+        if self.active_sub_worker:
+            if not force:
+                return
+            else:
+                try:
+                    self.active_sub_worker.quit()
+                except Exception:
+                    pass
+        if not self.sub_queue:
+            return
+        next_path = self.sub_queue.pop(0)
+        self.active_sub_worker = SubtitleWorker(next_path)
+        self.active_sub_worker.status_updated.connect(self._on_sub_status_updated)
+        self.active_sub_worker.segment_ready.connect(self._on_sub_segment_ready)
+        self.active_sub_worker.finished.connect(self._on_subtitles_finished)
+        self.active_sub_worker.start()
+
+    def _on_sub_status_updated(self, video_path: str, status_text: str):
+        if 0 <= self.current_idx < len(self.clips) and self.clips[self.current_idx].path == video_path:
+            self._show_hud(f"AI: {status_text}")
+
+    def _on_sub_segment_ready(self, video_path: str, segment: dict):
+        if video_path not in self.subtitles:
+            self.subtitles[video_path] = []
+        self.subtitles[video_path].append(segment)
+        if 0 <= self.current_idx < len(self.clips) and self.clips[self.current_idx].path == video_path:
+            self._refresh_current_subtitle_display()
+
+    def _on_subtitles_finished(self, video_path: str, subs: list, error_msg: str):
+        self.active_sub_worker = None
+        if subs:
+            self.subtitles[video_path] = subs
+            if 0 <= self.current_idx < len(self.clips) and self.clips[self.current_idx].path == video_path:
+                self._show_hud("AI Subtitles: Ready")
+                self._refresh_current_subtitle_display()
+        else:
+            if error_msg:
+                self._show_hud(f"Subtitle error: {error_msg[:28]}")
+
+        self._start_next_subtitle_job()
+
+    def _refresh_current_subtitle_display(self):
+        if 0 <= self.current_idx < len(self.clips):
+            clip = self.clips[self.current_idx]
+            pos = self.player.position()
+            subs = self.subtitles.get(clip.path, [])
+            current_sub_text = ""
+            for s in subs:
+                if s["start"] <= pos <= s["end"]:
+                    current_sub_text = s["text"]
+                    break
+            self.subtitle_overlay.set_text(current_sub_text)
+            if current_sub_text and self.subtitle_overlay.isVisible():
+                cw = self.central_widget.width()
+                ch = self.central_widget.height()
+                bounds = self._get_overlay_bounds()
+                sw = self.subtitle_overlay.width()
+                sh = self.subtitle_overlay.height()
+                sx = bounds.left() + (cw - sw) // 2
+                sy = bounds.top() + max(0, ch - sh - 75)
+                self.subtitle_overlay.move(sx, sy)
+                self.subtitle_overlay.raise_()
 
     def _get_edge(self, pos: QPoint) -> Edge:
         if self.isFullScreen() or self.is_maximized_workarea:
@@ -1132,6 +1440,11 @@ class MainWindow(QMainWindow):
         menu.addAction("Volume Down [Down Arrow]", self._volume_down)
         menu.addSeparator()
 
+        menu.addAction("Load Subtitles (.srt, .vtt, .json)...", self._load_subtitle_dialog)
+        menu.addAction("Generate AI Subtitles", self._generate_subtitles_for_current)
+        menu.addAction("Toggle Subtitles", self._toggle_subtitles)
+        menu.addSeparator()
+
         menu.addAction("Cycle Aspect Ratio (Fill / Stretch / Fit) [A]", self._toggle_aspect_ratio)
         menu.addSeparator()
 
@@ -1163,6 +1476,7 @@ class MainWindow(QMainWindow):
                 self.player.setPosition(seek_pos)
             self._sync_clip_timeline_cuts()
             self._update_global_timeline()
+            self._refresh_current_subtitle_display()
 
     def _on_media_status_changed(self, status):
         if status in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia):
@@ -1209,6 +1523,7 @@ class MainWindow(QMainWindow):
                 self.player.stop()
                 self._update_global_timeline()
                 self.timeline.set_cuts(0, 0)
+                self.subtitle_overlay.set_text("")
         self._wake_ui()
 
     def _set_in_point(self):
@@ -1259,6 +1574,25 @@ class MainWindow(QMainWindow):
                     self._next_clip()
                 else:
                     self.player.setPosition(clip.start_ms)
+
+            subs = self.subtitles.get(clip.path, [])
+            current_sub_text = ""
+            for s in subs:
+                if s["start"] <= pos <= s["end"]:
+                    current_sub_text = s["text"]
+                    break
+            self.subtitle_overlay.set_text(current_sub_text)
+            if current_sub_text and self.subtitle_overlay.isVisible():
+                cw = self.central_widget.width()
+                ch = self.central_widget.height()
+                bounds = self._get_overlay_bounds()
+                sw = self.subtitle_overlay.width()
+                sh = self.subtitle_overlay.height()
+                sx = bounds.left() + (cw - sw) // 2
+                sy = bounds.top() + max(0, ch - sh - 75)
+                self.subtitle_overlay.move(sx, sy)
+                self.subtitle_overlay.raise_()
+
         self._update_global_timeline()
 
     def _format_ms(self, ms: int) -> str:
@@ -1285,4 +1619,4 @@ class MainWindow(QMainWindow):
             VideoEngine.export_timeline(self.clips, out_path)
             QMessageBox.information(self, "Success", "Video exported successfully.")
         except Exception as e:
-            QMessageBox.critical(self, "Error", f"FFmpeg processing error: {e}")
+            QMessageBox.critical(self, "Error", f"FFmpeg processing error: {e}") 
