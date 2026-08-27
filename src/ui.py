@@ -883,6 +883,7 @@ class MainWindow(QMainWindow):
         self.blank_cursor = make_blank_cursor()
         self.volume_level = 100
         self.overlays_allowed = True
+        self._advancing = False
 
         self.settings = QSettings("Narsil", "NarsilPlayer")
         saved_lang = self.settings.value("default_sub_lang", "en")
@@ -979,8 +980,8 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("M"), self, self.toggle_maximize)
         QShortcut(QKeySequence("A"), self, self._toggle_aspect_ratio)
         QShortcut(QKeySequence("Ctrl+O"), self, self._open_files_dialog)
-        QShortcut(QKeySequence(Qt.Key.Key_Left), self, self._seek_backward_5min)
-        QShortcut(QKeySequence(Qt.Key.Key_Right), self, self._seek_forward_5min)
+        QShortcut(QKeySequence(Qt.Key.Key_Left), self, self._seek_backward_5s)
+        QShortcut(QKeySequence(Qt.Key.Key_Right), self, self._seek_forward_5s)
         QShortcut(QKeySequence(Qt.Key.Key_Up), self, self._volume_up)
         QShortcut(QKeySequence(Qt.Key.Key_Down), self, self._volume_down)
         QShortcut(QKeySequence("I"), self, self._set_in_point)
@@ -1288,6 +1289,7 @@ class MainWindow(QMainWindow):
 
     def _on_idle_timeout(self):
         self._sync_overlay_visibility()
+        self._check_stalled_playback()
         if not self.is_idle:
             self.is_idle = True
             self.fade_anim.stop()
@@ -1333,11 +1335,11 @@ class MainWindow(QMainWindow):
         self._update_global_timeline()
         self._wake_ui()
 
-    def _seek_backward_5min(self):
-        self._seek_relative(-300000)
+    def _seek_backward_5s(self):
+        self._seek_relative(-5000)
 
-    def _seek_forward_5min(self):
-        self._seek_relative(300000)
+    def _seek_forward_5s(self):
+        self._seek_relative(5000)
 
     def _seek_relative(self, delta_ms: int):
         if not self.clips or self.current_idx < 0:
@@ -1681,8 +1683,8 @@ class MainWindow(QMainWindow):
         menu.addAction("Pause" if is_playing else "Play [Space]", self._toggle_playback)
         menu.addSeparator()
 
-        menu.addAction("Seek -5 Min [Left Arrow]", self._seek_backward_5min)
-        menu.addAction("Seek +5 Min [Right Arrow]", self._seek_forward_5min)
+        menu.addAction("Seek -5 Sec [Left Arrow]", self._seek_backward_5s)
+        menu.addAction("Seek +5 Sec [Right Arrow]", self._seek_forward_5s)
         menu.addAction("Volume Up [Up Arrow]", self._volume_up)
         menu.addAction("Volume Down [Down Arrow]", self._volume_down)
         menu.addSeparator()
@@ -1735,11 +1737,51 @@ class MainWindow(QMainWindow):
             self._update_global_timeline()
             self._refresh_current_subtitle_display()
 
+    def _advance_after_clip_end(self):
+        """A clip reached its end. Never call setSource() directly from inside a
+        mediaStatusChanged/positionChanged slot — the backend is mid-transition
+        and the new source can be silently dropped, which leaves playback frozen
+        on the last frame. Defer to the next event-loop cycle instead."""
+        if not self.clips or self.current_idx < 0:
+            return
+        if self._advancing:
+            return
+        self._advancing = True
+        QTimer.singleShot(0, self._do_advance)
+
+    def _do_advance(self):
+        try:
+            if not self.clips or self.current_idx < 0:
+                return
+            if self.current_idx + 1 < len(self.clips):
+                self.current_idx += 1
+                self._load_current_clip()
+            else:
+                clip = self.clips[self.current_idx]
+                self.player.setPosition(clip.start_ms)
+                self.player.play()
+        finally:
+            self._advancing = False
+
+    def _check_stalled_playback(self):
+        """Safety net: if a status signal was missed and we are parked at the end
+        of a clip with more clips queued, move on anyway."""
+        if self._advancing or not self.clips or self.current_idx < 0:
+            return
+        if self.current_idx + 1 >= len(self.clips):
+            return
+        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            return
+        if self.player.mediaStatus() == QMediaPlayer.MediaStatus.EndOfMedia:
+            self._advance_after_clip_end()
+
     def _on_media_status_changed(self, status):
         if status in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia):
             if self.pending_seek_pos > 0:
                 self.player.setPosition(self.pending_seek_pos)
                 self.pending_seek_pos = 0
+        elif status == QMediaPlayer.MediaStatus.EndOfMedia:
+            self._advance_after_clip_end()
 
     def _sync_clip_timeline_cuts(self):
         if 0 <= self.current_idx < len(self.clips):
@@ -1827,10 +1869,8 @@ class MainWindow(QMainWindow):
         if 0 <= self.current_idx < len(self.clips):
             clip = self.clips[self.current_idx]
             if clip.end_ms > 0 and pos >= clip.end_ms:
-                if self.current_idx + 1 < len(self.clips):
-                    self._next_clip()
-                else:
-                    self.player.setPosition(clip.start_ms)
+                self._advance_after_clip_end()
+                return
 
             subs = self.subtitles.get(clip.path, [])
             current_sub_text = ""
