@@ -18,11 +18,11 @@ from PyQt6.QtCore import (
 from PyQt6.QtGui import (
     QColor, QKeySequence, QShortcut, QMouseEvent, QDragEnterEvent,
     QDropEvent, QPainter, QLinearGradient, QPen, QCursor, QGuiApplication,
-    QPainterPath, QFont, QBitmap, QAction, QActionGroup
+    QPainterPath, QFont, QFontMetrics, QBitmap, QAction, QActionGroup
 )
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QLabel, QPushButton, QFileDialog, QMessageBox, QMenu,
+    QLabel, QPushButton, QFileDialog, QMessageBox, QMenu, QInputDialog,
     QGraphicsOpacityEffect
 )
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
@@ -31,20 +31,39 @@ from PyQt6.QtMultimediaWidgets import QVideoWidget
 from src.models import VideoClip
 from src.engine import VideoEngine
 
-try:
-    from faster_whisper import WhisperModel
-    HAS_WHISPER = True
-except ImportError:
-    HAS_WHISPER = False
+import importlib.util
+import threading
 
-try:
-    from deep_translator import GoogleTranslator
-    HAS_TRANSLATOR = True
-except ImportError:
-    HAS_TRANSLATOR = False
+HAS_WHISPER = importlib.util.find_spec("faster_whisper") is not None
+HAS_TRANSLATOR = importlib.util.find_spec("requests") is not None
+
+_WHISPER_MODEL = None
+_WHISPER_MODEL_NAME = ""
+_WHISPER_LOCK = threading.Lock()
 
 
-LANG_DISPLAY_NAMES = {"en": "English", "ro": "Romanian", "original": "Original Language"}
+def get_whisper_model(model_name: str = "base"):
+    global _WHISPER_MODEL, _WHISPER_MODEL_NAME
+    with _WHISPER_LOCK:
+        if _WHISPER_MODEL is None or _WHISPER_MODEL_NAME != model_name:
+            from faster_whisper import WhisperModel
+            _WHISPER_MODEL = WhisperModel(
+                model_name, device="cpu", compute_type="int8",
+                cpu_threads=max(4, (os.cpu_count() or 8) // 2)
+            )
+            _WHISPER_MODEL_NAME = model_name
+        return _WHISPER_MODEL
+
+
+TRANSLATE_LANGUAGES = {
+    "English": "en", "Romanian": "ro", "Spanish": "es", "French": "fr",
+    "German": "de", "Italian": "it", "Portuguese": "pt", "Russian": "ru",
+    "Turkish": "tr", "Arabic": "ar", "Hungarian": "hu", "Dutch": "nl",
+    "Polish": "pl", "Greek": "el", "Japanese": "ja", "Korean": "ko",
+    "Chinese (Simplified)": "zh-CN", "Hindi": "hi", "Ukrainian": "uk",
+}
+LANG_DISPLAY_NAMES = {code: name for name, code in TRANSLATE_LANGUAGES.items()}
+LANG_DISPLAY_NAMES["original"] = "Original Language"
 
 
 def resolve_video_path(path_str: str) -> str:
@@ -326,15 +345,264 @@ def make_blank_cursor() -> QCursor:
     return QCursor(bm, bm)
 
 
+_REQ_PATCHED = False
+
+
+def _log(msg: str):
+    try:
+        print(f"[narsil] {msg}", file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
+def _ensure_request_timeout():
+    """deep-translator calls requests.get() without a timeout, so one stuck
+    connection can freeze a whole translation job for hours."""
+    global _REQ_PATCHED
+    if _REQ_PATCHED:
+        return
+    import requests
+    orig_get = requests.get
+
+    def get_with_timeout(*args, **kwargs):
+        kwargs.setdefault("timeout", 15)
+        return orig_get(*args, **kwargs)
+
+    requests.get = get_with_timeout
+
+_GT_URL = "https://translate.googleapis.com/translate_a/single"
+
+
+def _log(msg: str):
+    try:
+        print(f"[narsil] {msg}", file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
+def _google_translate(text: str, target_lang: str, attempts: int = 4) -> str:
+    """One request to Google's public JSON endpoint. Retries with backoff on
+    rate limits (429) and server errors; raises with the real reason otherwise."""
+    import requests
+    last = "unknown error"
+    for attempt in range(attempts):
+        try:
+            r = requests.get(
+                _GT_URL,
+                params={"client": "gtx", "sl": "auto", "tl": target_lang, "dt": "t", "q": text},
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=15,
+            )
+            if r.status_code == 429 or r.status_code >= 500:
+                last = f"HTTP {r.status_code}"
+                time.sleep(2 * (attempt + 1))
+                continue
+            r.raise_for_status()
+            data = r.json()
+            return "".join(seg[0] for seg in data[0] if seg and seg[0])
+        except Exception as e:
+            last = f"{type(e).__name__}: {e}"
+            time.sleep(1)
+    raise RuntimeError(last)
+
+
+def translate_texts(texts: List[str], target_lang: str, cancel_check, on_batch) -> int:
+    """Translate cue texts in order, in batches of lines. on_batch(start_index, list)
+    runs after every batch. Returns how many cues could not be translated."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    t0 = time.monotonic()
+    failed = 0
+    bad_batches = 0
+    last_error = ""
+
+    batches, cur, size = [], [], 0
+    for t in texts:
+        if cur and (len(cur) >= 30 or size + len(t) > 1500):
+            batches.append(cur)
+            cur, size = [], 0
+        cur.append(t)
+        size += len(t) + 1
+    if cur:
+        batches.append(cur)
+
+    def one(text):
+        if cancel_check():
+            return None
+        try:
+            return _google_translate(text, target_lang, attempts=2).strip() or None
+        except Exception:
+            return None
+
+    start = 0
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for chunk in batches:
+            if cancel_check():
+                return failed
+            parts = None
+            request_failed = False
+            try:
+                res = _google_translate("\n".join(chunk), target_lang)
+                cand = [p.strip() for p in res.strip("\n").split("\n")]
+                if len(cand) == len(chunk):
+                    parts = cand
+            except Exception as e:
+                last_error = str(e)
+                request_failed = True
+
+            batch_failed = 0
+            if parts is None and request_failed:
+                parts = list(chunk)
+                batch_failed = len(chunk)
+            elif parts is None:
+                singles = list(pool.map(one, chunk))
+                if cancel_check():
+                    return failed
+                parts = []
+                for original, translated in zip(chunk, singles):
+                    if translated is None:
+                        batch_failed += 1
+                        parts.append(original)
+                    else:
+                        parts.append(translated)
+
+            failed += batch_failed
+            bad_batches = bad_batches + 1 if batch_failed == len(chunk) else 0
+            if bad_batches >= 3:
+                raise RuntimeError(f"Translation failed ({last_error or 'no response'})")
+            on_batch(start, parts)
+            start += len(chunk)
+    _log(f"translated {len(texts)} cues to {target_lang} in {time.monotonic() - t0:.0f}s, {failed} failed")
+    return failed
+
 class SubtitleWorker(QThread):
     status_updated = pyqtSignal(str, str)
     segment_ready = pyqtSignal(str, dict, str)
-    finished = pyqtSignal(str, list, str, str)
+    done = pyqtSignal(str, list, str, str)
 
-    def __init__(self, video_path: str, target_lang: str = "ro"):
+    def __init__(self, video_path: str, target_lang: str = "en"):
         super().__init__()
         self.video_path = video_path
         self.target_lang = target_lang
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def _transcribe(self, task_mode: str, top_pct: int) -> List[Dict[str, Any]]:
+        t0 = time.monotonic()
+        self.status_updated.emit(self.video_path, "Loading model...")
+        model = get_whisper_model()
+        if self._cancel:
+            return []
+        self.status_updated.emit(self.video_path, "Reading audio...")
+        batched = False
+        try:
+            from faster_whisper import BatchedInferencePipeline
+            segments_gen, info = BatchedInferencePipeline(model=model).transcribe(
+                self.video_path, task=task_mode, beam_size=1,
+                word_timestamps=True, batch_size=8
+            )
+            batched = True
+        except (ImportError, TypeError):
+            segments_gen, info = model.transcribe(
+                self.video_path, beam_size=1, vad_filter=True, task=task_mode,
+                word_timestamps=True, condition_on_previous_text=False
+            )
+        words: List[Dict[str, Any]] = []
+        total_duration = info.duration if info and info.duration else 1.0
+        for s in segments_gen:
+            if self._cancel:
+                return []
+            seg_words = getattr(s, "words", None)
+            if seg_words:
+                for w in seg_words:
+                    token = (w.word or "").strip()
+                    if token:
+                        words.append({"word": token, "start": w.start, "end": w.end})
+            else:
+                toks = s.text.split()
+                if toks:
+                    step = max(0.01, s.end - s.start) / len(toks)
+                    for k, tok in enumerate(toks):
+                        words.append({"word": tok, "start": s.start + k * step,
+                                      "end": s.start + (k + 1) * step})
+            pct = min(top_pct, int((s.end / total_duration) * top_pct))
+            self.status_updated.emit(self.video_path, f"Transcribing {pct}%")
+        words.sort(key=lambda w: w["start"])
+        _log(f"transcribed in {time.monotonic() - t0:.0f}s, {len(words)} words, batched={batched}")
+        return build_subtitle_cues(words)
+
+    def run(self):
+        lang = self.target_lang
+        needs_translation = lang not in ("en", "original")
+        try:
+            t_start = time.monotonic()
+            raw_segments = None
+            did_transcribe = False
+
+            if needs_translation:
+                if not HAS_TRANSLATOR:
+                    self.done.emit(self.video_path, [], "requests is not installed", lang)
+                    return
+                raw_segments = load_cached_subtitles(self.video_path, "original") or None
+
+            if raw_segments is None:
+                if not HAS_WHISPER:
+                    self.done.emit(self.video_path, [], "faster-whisper is not installed", lang)
+                    return
+                task_mode = "translate" if lang == "en" else "transcribe"
+                raw_segments = self._transcribe(task_mode, 85 if needs_translation else 99)
+                did_transcribe = True
+                if self._cancel:
+                    return
+                if needs_translation and raw_segments:
+                    save_cached_subtitles(self.video_path, raw_segments, "original")
+
+            results: List[Dict[str, Any]] = []
+            if needs_translation and raw_segments:
+                lang_name = LANG_DISPLAY_NAMES.get(lang, lang)
+                lo = 85 if did_transcribe else 0
+                texts = [c["text"] for c in raw_segments]
+                self.status_updated.emit(self.video_path, f"Translating to {lang_name} {lo}%")
+
+                def on_batch(start, parts):
+                    for j, text in enumerate(parts):
+                        src = raw_segments[start + j]
+                        seg = {"start": src["start"], "end": src["end"], "text": text}
+                        results.append(seg)
+                        self.segment_ready.emit(self.video_path, seg, lang)
+                    pct = lo + int(len(results) / len(texts) * (99 - lo))
+                    self.status_updated.emit(self.video_path, f"Translating to {lang_name} {min(99, pct)}%")
+
+                failed = translate_texts(texts, lang, lambda: self._cancel, on_batch)
+                if self._cancel:
+                    return
+                if failed > len(texts) // 2:
+                    raise RuntimeError("Translation mostly failed - try again later")
+            else:
+                for item in raw_segments:
+                    results.append(item)
+                    self.segment_ready.emit(self.video_path, item, lang)
+
+            save_cached_subtitles(self.video_path, results, lang)
+            _log(f"subtitles ready ({lang}) in {time.monotonic() - t_start:.0f}s")
+            self.done.emit(self.video_path, results, "", lang)
+        except Exception as e:
+            traceback.print_exc()
+            self.done.emit(self.video_path, [], str(e), lang)
+    status_updated = pyqtSignal(str, str)
+    segment_ready = pyqtSignal(str, dict, str)
+    done = pyqtSignal(str, list, str, str)
+
+    def __init__(self, video_path: str, target_lang: str = "en"):
+        super().__init__()
+        self.video_path = video_path
+        self.target_lang = target_lang
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
 
     def _safe_translate_batch(self, texts: List[str], translator) -> List[str]:
         if not texts or not translator:
@@ -362,26 +630,29 @@ class SubtitleWorker(QThread):
                 out.append(t)
         return out
 
-    def run(self):
-        if not HAS_WHISPER:
-            self.finished.emit(self.video_path, [], "faster-whisper is not installed.", self.target_lang)
-            return
+        def run(self):
+            if not HAS_WHISPER:
+                self.finished.emit(self.video_path, [], "faster-whisper is not installed.", self.target_lang)
+                return
 
         try:
-            self.status_updated.emit(self.video_path, "Loading AI model...")
-            model = WhisperModel("base", device="cpu", compute_type="int8")
-
+            self.status_updated.emit(self.video_path, "Loading model...")
+            model = get_whisper_model()
+            if self._cancel:
+                return
+            
             task_mode = "translate" if self.target_lang == "en" else "transcribe"
-            self.status_updated.emit(self.video_path, "Processing speech...")
+            self.status_updated.emit(self.video_path, "Reading audio...")
             segments_gen, info = model.transcribe(
-                self.video_path, beam_size=1, vad_filter=True,
-                task=task_mode, word_timestamps=True
+                self.video_path, beam_size=1, vad_filter=True, task=task_mode,
+                word_timestamps=True, condition_on_previous_text=False
             )
 
             words: List[Dict[str, Any]] = []
             total_duration = info.duration if info and info.duration else 1.0
-
             for s in segments_gen:
+                if self._cancel:
+                    return
                 seg_words = getattr(s, "words", None)
                 if seg_words:
                     for w in seg_words:
@@ -392,38 +663,39 @@ class SubtitleWorker(QThread):
                     token = s.text.strip()
                     if token:
                         words.append({"word": token, "start": s.start, "end": s.end})
-                pct = min(85, int((s.end / total_duration) * 85))
-                self.status_updated.emit(self.video_path, f"Speech recognition ({pct}%)...")
+                pct = min(90, int((s.end / total_duration) * 90))
+                self.status_updated.emit(self.video_path, f"Transcribing {pct}%")
 
             raw_segments = build_subtitle_cues(words)
-
             results = []
-            if self.target_lang == "ro" and HAS_TRANSLATOR and raw_segments:
-                self.status_updated.emit(self.video_path, "Translating to Romanian...")
+
+            needs_translation = self.target_lang not in ("en", "original") and HAS_TRANSLATOR
+            if needs_translation and raw_segments:
+                lang_name = LANG_DISPLAY_NAMES.get(self.target_lang, self.target_lang)
+                self.status_updated.emit(self.video_path, f"Translating to {lang_name}...")
                 try:
-                    translator = GoogleTranslator(source='auto', target='ro')
+                    from deep_translator import GoogleTranslator
+                    translator = GoogleTranslator(source='auto', target=self.target_lang)
                 except Exception:
                     translator = None
 
-                batch_size = 15
+                batch_size = 40
                 for i in range(0, len(raw_segments), batch_size):
+                    if self._cancel:
+                        return
                     chunk = raw_segments[i:i + batch_size]
                     texts = [c["text"] for c in chunk]
                     translated_texts = self._safe_translate_batch(texts, translator)
-
                     for j, item in enumerate(chunk):
-                        trans_text = translated_texts[j] if j < len(translated_texts) else item["text"]
                         seg_item = {
                             "start": item["start"],
                             "end": item["end"],
-                            "text": trans_text
+                            "text": translated_texts[j] if j < len(translated_texts) else item["text"],
                         }
                         results.append(seg_item)
                         self.segment_ready.emit(self.video_path, seg_item, self.target_lang)
-
-                    pct = 85 + int(((i + len(chunk)) / len(raw_segments)) * 14)
-                    self.status_updated.emit(self.video_path, f"Translating ({min(99, pct)}%)...")
-                    time.sleep(0.15)
+                    pct = 90 + int(((i + len(chunk)) / len(raw_segments)) * 9)
+                    self.status_updated.emit(self.video_path, f"Translating {min(99, pct)}%")
             else:
                 for item in raw_segments:
                     results.append(item)
@@ -462,54 +734,148 @@ class OverlayWindow(QWidget):
 
 
 class SubtitleOverlay(OverlayWindow):
-    def __init__(self, parent=None):
+    DEFAULT_REL_X = 0.5
+    DEFAULT_BOTTOM_GAP = 80
+
+    def __init__(self, bounds_provider, parent=None):
         super().__init__(parent)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.layout = QVBoxLayout(self)
-        self.layout.setContentsMargins(0, 0, 0, 0)
-        self.label = QLabel(self)
-        self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.label.setWordWrap(True)
-        self.label.setStyleSheet("""
-            QLabel {
-                background-color: rgba(4, 15, 30, 0.90);
-                color: #ffffff;
-                border: 1px solid #1b4965;
-                border-radius: 4px;
-                padding: 6px 14px;
-                font-family: 'Segoe UI', 'Arial', sans-serif;
-                font-size: 15px;
-                font-weight: bold;
-                letter-spacing: 0.5px;
-            }
-        """)
-        self.layout.addWidget(self.label)
+        self.bounds_provider = bounds_provider
+        self.store = QSettings("Narsil", "NarsilPlayer")
+        try:
+            self.rel_x = float(self.store.value("sub_rel_x", self.DEFAULT_REL_X))
+            self.bottom_gap = int(float(self.store.value("sub_bottom_gap", self.DEFAULT_BOTTOM_GAP)))
+        except (TypeError, ValueError):
+            self.rel_x, self.bottom_gap = self.DEFAULT_REL_X, self.DEFAULT_BOTTOM_GAP
+        self.dragging = False
+        self._drag_offset = QPoint()
         self.current_text = ""
         self.enabled = True
         self.allowed = True
+        self.lines: List[str] = []
+        self.sub_font = QFont("Segoe UI", 20)
+        self.sub_font.setWeight(QFont.Weight.DemiBold)
+        self.max_text_width = 900
         self.hide()
+
+    def reposition(self):
+        b = self.bounds_provider()
+        if b.width() <= 0 or b.height() <= 0:
+            return
+        w, h = self.width(), self.height()
+        x = b.left() + int(b.width() * self.rel_x) - w // 2
+        y = b.top() + b.height() - self.bottom_gap - h
+        x = max(b.left(), min(x, b.left() + b.width() - w))
+        y = max(b.top(), min(y, b.top() + b.height() - h))
+        self.move(x, y)
+
+    def set_max_width(self, w: int):
+        w = max(320, int(w * 0.78))
+        if w != self.max_text_width:
+            self.max_text_width = w
+            if self.current_text:
+                self._layout_text(self.current_text)
+
+    def _layout_text(self, text: str):
+        fm = QFontMetrics(self.sub_font)
+        lines, cur = [], ""
+        for word in text.split():
+            trial = word if not cur else cur + " " + word
+            if fm.horizontalAdvance(trial) <= self.max_text_width or not cur:
+                cur = trial
+            else:
+                lines.append(cur)
+                cur = word
+        if cur:
+            lines.append(cur)
+        self.lines = lines[:3]
+        w = max((fm.horizontalAdvance(ln) for ln in self.lines), default=0) + 40
+        h = len(self.lines) * (fm.height() + 6) + 20
+        self.resize(max(60, w), max(30, h))
+        if not self.dragging:
+            self.reposition()
+        self.update()
 
     def set_text(self, text: str):
         if not self.enabled or not self.allowed:
             if self.isVisible():
                 self.hide()
             return
-
-        text = text.strip()
+        text = " ".join(text.split())
         if "Error 500" in text or "That's an error" in text:
             text = ""
-
         if text == self.current_text and self.isVisible():
             return
-
         self.current_text = text
         if text:
-            self.label.setText(text)
-            self.adjustSize()
+            self._layout_text(text)
             self.show()
+            self.raise_()
         else:
             self.hide()
 
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self.dragging = True
+            self._drag_offset = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            e.accept()
+        else:
+            e.ignore()
+
+    def mouseMoveEvent(self, e):
+        if not self.dragging:
+            return
+        b = self.bounds_provider()
+        w, h = self.width(), self.height()
+        tl = e.globalPosition().toPoint() - self._drag_offset
+        x = max(b.left(), min(tl.x(), b.left() + b.width() - w))
+        y = max(b.top(), min(tl.y(), b.top() + b.height() - h))
+        self.move(x, y)
+        if b.width() > 0:
+            self.rel_x = (x + w / 2 - b.left()) / b.width()
+        self.bottom_gap = (b.top() + b.height()) - (y + h)
+        e.accept()
+
+    def mouseReleaseEvent(self, e):
+        if self.dragging:
+            self.dragging = False
+            self.store.setValue("sub_rel_x", self.rel_x)
+            self.store.setValue("sub_bottom_gap", self.bottom_gap)
+        e.accept()
+
+    def mouseDoubleClickEvent(self, e):
+        self.rel_x, self.bottom_gap = self.DEFAULT_REL_X, self.DEFAULT_BOTTOM_GAP
+        self.store.setValue("sub_rel_x", self.rel_x)
+        self.store.setValue("sub_bottom_gap", self.bottom_gap)
+        self.reposition()
+        e.accept()
+
+    def contextMenuEvent(self, e):
+        p = self.parentWidget()
+        if p is not None:
+            p.contextMenuEvent(e)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(0, 0, 0, 1))
+        if not self.lines:
+            return
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        fm = QFontMetrics(self.sub_font)
+        line_h = fm.height() + 6
+        y = 10 + fm.ascent()
+        for line in self.lines:
+            path = QPainterPath()
+            x = (self.width() - fm.horizontalAdvance(line)) / 2.0
+            path.addText(x, y, self.sub_font, line)
+            painter.setPen(QPen(QColor(0, 0, 0, 230), 4.5, Qt.PenStyle.SolidLine,
+                                Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(path)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#ffffff"))
+            painter.drawPath(path)
+            y += line_h
 
 class CustomTitleBar(QWidget):
     def __init__(self, parent=None):
@@ -884,10 +1250,17 @@ class MainWindow(QMainWindow):
         self.volume_level = 100
         self.overlays_allowed = True
         self._advancing = False
+        self._last_resume_save = 0.0
+        self._seek_retries = 0
+        self._last_seek_try = 0.0
+        self._workers = []
+        self._sub_status = ""
+        self._sub_job_started = 0.0
+        self._sub_pct_start = None
 
         self.settings = QSettings("Narsil", "NarsilPlayer")
         saved_lang = self.settings.value("default_sub_lang", "en")
-        self.default_sub_lang = saved_lang if saved_lang in ("en", "ro", "original") else "en"
+        self.default_sub_lang = saved_lang if saved_lang in LANG_DISPLAY_NAMES else "en"
 
         self.subtitles: Dict[str, List[Dict[str, Any]]] = {}
         self.sub_queue: List[Tuple[str, str]] = []
@@ -945,7 +1318,7 @@ class MainWindow(QMainWindow):
         self.fade_anim.setEasingCurve(QEasingCurve.Type.InOutQuad)
         self.fade_anim.finished.connect(self._on_fade_finished)
 
-        self.subtitle_overlay = SubtitleOverlay(parent=self)
+        self.subtitle_overlay = SubtitleOverlay(self._get_overlay_bounds, parent=self)
 
         self.hud = QLabel(self)
         self.hud.setWindowFlags(
@@ -990,6 +1363,7 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("N"), self, self._next_clip)
         QShortcut(QKeySequence("P"), self, self._prev_clip)
         QShortcut(QKeySequence("Ctrl+E"), self, self._export)
+        QShortcut(QKeySequence("S"), self, self._stop_subtitle_generation)
 
     def _bind_events(self):
         self.video_widget.double_clicked.connect(self.toggle_fullscreen)
@@ -1004,6 +1378,10 @@ class MainWindow(QMainWindow):
         self.idle_timer.setInterval(1000)
         self.idle_timer.timeout.connect(self._on_idle_timeout)
         self.idle_timer.start()
+        self.sub_status_timer = QTimer(self)
+        self.sub_status_timer.setInterval(1000)
+        self.sub_status_timer.timeout.connect(self._tick_sub_status)
+        self.sub_status_timer.start()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1061,15 +1439,9 @@ class MainWindow(QMainWindow):
             return
         if not self.subtitle_overlay.isVisible():
             return
-        bounds = self._get_overlay_bounds()
-        cw = self.central_widget.width()
-        ch = self.central_widget.height()
-        sw = self.subtitle_overlay.width()
-        sh = self.subtitle_overlay.height()
-        sx = bounds.left() + max(0, min(bounds.width() - sw, (cw - sw) // 2))
-        sy = bounds.top() + max(0, min(bounds.height() - sh - 10, ch - sh - 75))
-        sx, sy = self._clamp_to_screen(self.subtitle_overlay, sx, sy)
-        self.subtitle_overlay.move(sx, sy)
+        self.subtitle_overlay.set_max_width(self.central_widget.width())
+        if not self.subtitle_overlay.dragging:
+            self.subtitle_overlay.reposition()
         self.subtitle_overlay.raise_()
 
     def _should_show_overlays(self) -> bool:
@@ -1088,11 +1460,12 @@ class MainWindow(QMainWindow):
         if allowed:
             self._reposition_overlays()
             self.timeline.show()
+            if self.hud_timer.isActive():
+                self.hud.show()
             self._refresh_current_subtitle_display()
         else:
             self.timeline.hide()
             self.hud.hide()
-            self.hud_timer.stop()
             self.subtitle_overlay.hide()
 
     def _sync_overlay_visibility(self):
@@ -1110,12 +1483,14 @@ class MainWindow(QMainWindow):
         self._set_overlays_allowed(False)
 
     def closeEvent(self, event):
-        if self.active_sub_worker:
-            try:
-                self.active_sub_worker.terminate()
-                self.active_sub_worker.wait(200)
-            except Exception:
-                pass
+        self._save_resume_position()
+        self.settings.sync()
+        for w in list(self._workers):
+            w.cancel()
+        for w in list(self._workers):
+            if not w.wait(3000):
+                w.terminate()
+                w.wait(1000)
         self.timeline.hide()
         self.timeline.close()
         self.hud.hide()
@@ -1166,14 +1541,13 @@ class MainWindow(QMainWindow):
         self.audio.setVolume(min(1.0, self.volume_level / 100.0))
         self._show_hud(f"Volume: {self.volume_level}%")
 
-    def _show_hud(self, text: str):
-        if not self.overlays_allowed:
-            return
+    def _show_hud(self, text: str, ms: int = 2500):
         self.hud.setText(text)
         self.hud.adjustSize()
-        self.hud.show()
-        self._reposition_overlays()
-        self.hud_timer.start(2500)
+        self.hud_timer.start(ms)
+        if self.overlays_allowed:
+            self.hud.show()
+            self._reposition_overlays()
 
     def _fade_hud(self):
         self.hud.hide()
@@ -1388,21 +1762,12 @@ class MainWindow(QMainWindow):
                 clip.end_ms = dur
             self.clips.append(clip)
 
-            cached = load_cached_subtitles(p, self.default_sub_lang)
-            if cached:
-                self.subtitles[p] = cached
-            else:
-                job = (p, self.default_sub_lang)
-                if job not in self.sub_queue:
-                    self.sub_queue.append(job)
-
         if should_play:
             self.current_idx = 0
-            self._load_current_clip()
+            QTimer.singleShot(0, lambda: self._load_current_clip(use_resume=True))
 
         self._update_global_timeline()
         self._sync_clip_timeline_cuts()
-        self._start_next_subtitle_job()
         self._reposition_overlays()
         self._wake_ui()
 
@@ -1426,28 +1791,53 @@ class MainWindow(QMainWindow):
     def _generate_subtitles_for_current(self, target_lang: str = None):
         if not (0 <= self.current_idx < len(self.clips)):
             return
-        if not HAS_WHISPER:
-            self._show_hud("Error: faster-whisper not installed")
-            return
         if target_lang is None:
             target_lang = self.default_sub_lang
         cur_clip_path = self.clips[self.current_idx].path
-        job = (cur_clip_path, target_lang)
-        self.sub_queue = [j for j in self.sub_queue if j[0] != cur_clip_path]
-        self.sub_queue.insert(0, job)
 
-        self._show_hud(f"AI: Generating {LANG_DISPLAY_NAMES.get(target_lang, target_lang)} Subtitles...")
+        cached = load_cached_subtitles(cur_clip_path, target_lang)
+        if cached:
+            self.subtitles[cur_clip_path] = cached
+            self.subtitle_overlay.enabled = True
+            self._show_hud(f"Subtitles ready ({LANG_DISPLAY_NAMES.get(target_lang, target_lang)})")
+            self._refresh_current_subtitle_display()
+            return
+
+        if not HAS_WHISPER:
+            self._show_hud("faster-whisper is not installed")
+            return
+
+        self.subtitles[cur_clip_path] = []
+        self.subtitle_overlay.enabled = True
+        self.sub_queue = [j for j in self.sub_queue if j[0] != cur_clip_path]
+        self.sub_queue.insert(0, (cur_clip_path, target_lang))
+        self._show_hud(f"Generating subtitles ({LANG_DISPLAY_NAMES.get(target_lang, target_lang)})...")
         self._start_next_subtitle_job(force=True)
 
-    def _set_default_sub_lang(self, lang: str):
-        if lang not in ("en", "ro", "original"):
+    def _stop_subtitle_generation(self):
+        w = self.active_sub_worker
+        if w is None and not self.sub_queue:
+            self._show_hud("No subtitles are being generated")
             return
-        self.default_sub_lang = lang
-        self.settings.setValue("default_sub_lang", lang)
-        if 0 <= self.current_idx < len(self.clips):
-            self._generate_subtitles_for_current(lang)
-        else:
-            self._show_hud(f"Default subtitle language: {LANG_DISPLAY_NAMES.get(lang, lang)}")
+        if w is not None:
+            w.cancel()
+        self.active_sub_worker = None
+        self.sub_queue.clear()
+        self._sub_status = ""
+        self._show_hud("Subtitle generation stopped")
+
+    def _choose_language_and_generate(self):
+        names = list(TRANSLATE_LANGUAGES.keys())
+        current = LANG_DISPLAY_NAMES.get(self.default_sub_lang, "English")
+        idx = names.index(current) if current in names else 0
+        name, ok = QInputDialog.getItem(
+            self, "Subtitles", "Translate subtitles into:", names, idx, False
+        )
+        if ok and name:
+            code = TRANSLATE_LANGUAGES[name]
+            self.default_sub_lang = code
+            self.settings.setValue("default_sub_lang", code)
+            self._generate_subtitles_for_current(code)
 
     def _toggle_subtitles(self):
         self.subtitle_overlay.enabled = not self.subtitle_overlay.enabled
@@ -1459,45 +1849,89 @@ class MainWindow(QMainWindow):
         self._show_hud(f"Subtitles: {status}")
 
     def _start_next_subtitle_job(self, force: bool = False):
-        if self.active_sub_worker:
+        if self.active_sub_worker is not None:
             if not force:
                 return
-            else:
-                try:
-                    self.active_sub_worker.terminate()
-                except Exception:
-                    pass
+            self.active_sub_worker.cancel()
+            self.active_sub_worker = None
         if not self.sub_queue:
             return
         next_path, target_lang = self.sub_queue.pop(0)
-        self.active_sub_worker = SubtitleWorker(next_path, target_lang)
-        self.active_sub_worker.status_updated.connect(self._on_sub_status_updated)
-        self.active_sub_worker.segment_ready.connect(self._on_sub_segment_ready)
-        self.active_sub_worker.finished.connect(self._on_subtitles_finished)
-        self.active_sub_worker.start()
+        w = SubtitleWorker(next_path, target_lang)
+        w.status_updated.connect(lambda p, t, w=w: self._on_sub_status_updated(w, p, t))
+        w.segment_ready.connect(lambda p, s, l, w=w: self._on_sub_segment_ready(w, p, s, l))
+        w.done.connect(lambda p, subs, err, l, w=w: self._on_subtitles_finished(w, p, subs, err, l))
+        w.finished.connect(lambda w=w: self._cleanup_worker(w))
+        self._workers.append(w)
+        self.active_sub_worker = w
+        self._sub_job_started = time.monotonic()
+        self._sub_status = "Starting..."
+        self._sub_pct_start = None
+        w.start()
 
-    def _on_sub_status_updated(self, video_path: str, status_text: str):
-        if 0 <= self.current_idx < len(self.clips) and self.clips[self.current_idx].path == video_path:
-            self._show_hud(f"AI: {status_text}")
+    def _cleanup_worker(self, w):
+        if w in self._workers:
+            self._workers.remove(w)
+        w.deleteLater()
 
-    def _on_sub_segment_ready(self, video_path: str, segment: dict, target_lang: str):
-        if video_path not in self.subtitles:
-            self.subtitles[video_path] = []
-        self.subtitles[video_path].append(segment)
-        if 0 <= self.current_idx < len(self.clips) and self.clips[self.current_idx].path == video_path:
+    def _is_current_path(self, video_path: str) -> bool:
+        return 0 <= self.current_idx < len(self.clips) and self.clips[self.current_idx].path == video_path
+
+    def _format_sub_status(self) -> str:
+        if not self._sub_status:
+            return ""
+        now = time.monotonic()
+        text = f"{self._sub_status}  ·  {self._format_ms(int((now - self._sub_job_started) * 1000))}"
+        m = re.search(r"(\d+)%", self._sub_status)
+        if m and self._sub_pct_start is not None:
+            pct = int(m.group(1))
+            t0, p0 = self._sub_pct_start
+            if pct - p0 >= 2 and pct < 100:
+                remaining = (now - t0) * (100 - pct) / (pct - p0)
+                text += f"  ·  ~{self._format_ms(int(remaining * 1000))} left"
+            else:
+                text += "  ·  estimating..."
+        text += "  ·  S = stop"
+        return text
+
+    def _tick_sub_status(self):
+        w = self.active_sub_worker
+        if w is not None and self._sub_status and self._is_current_path(w.video_path):
+            self._show_hud(self._format_sub_status(), 120000)
+
+    def _on_sub_status_updated(self, w, video_path: str, status_text: str):
+        if w is not self.active_sub_worker:
+            return
+        self._sub_status = status_text
+        m = re.search(r"(\d+)%", status_text)
+        if m and self._sub_pct_start is None:
+            self._sub_pct_start = (time.monotonic(), int(m.group(1)))
+        if self._is_current_path(video_path):
+            self._show_hud(self._format_sub_status(), 120000)
+
+    def _on_sub_segment_ready(self, w, video_path: str, segment: dict, target_lang: str):
+        if w is not self.active_sub_worker:
+            return
+        self.subtitles.setdefault(video_path, []).append(segment)
+        if self._is_current_path(video_path):
             self._refresh_current_subtitle_display()
 
-    def _on_subtitles_finished(self, video_path: str, subs: list, error_msg: str, target_lang: str):
+    def _on_subtitles_finished(self, w, video_path: str, subs: list, error_msg: str, target_lang: str):
+        if w is not self.active_sub_worker:
+            return
         self.active_sub_worker = None
+        self._sub_status = ""
+        is_current = self._is_current_path(video_path)
         if subs:
             self.subtitles[video_path] = subs
-            if 0 <= self.current_idx < len(self.clips) and self.clips[self.current_idx].path == video_path:
-                self._show_hud(f"AI Subtitles ({LANG_DISPLAY_NAMES.get(target_lang, target_lang)}): Ready")
+            if is_current:
+                self._show_hud(f"Subtitles ready ({LANG_DISPLAY_NAMES.get(target_lang, target_lang)})", 3000)
                 self._refresh_current_subtitle_display()
-        else:
-            if error_msg:
-                self._show_hud(f"Subtitle error: {error_msg[:28]}")
-
+        elif error_msg:
+            self.subtitles.pop(video_path, None)
+            self._show_hud(f"Subtitle error: {error_msg[:80]}", 8000)
+        elif is_current:
+            self._show_hud("No speech found", 4000)
         self._start_next_subtitle_job()
 
     def _refresh_current_subtitle_display(self):
@@ -1689,19 +2123,17 @@ class MainWindow(QMainWindow):
         menu.addAction("Volume Down [Down Arrow]", self._volume_down)
         menu.addSeparator()
 
-        sub_menu = menu.addMenu("Translate Into")
+        sub_menu = menu.addMenu("Subtitles")
         sub_menu.setStyleSheet(menu.styleSheet())
-        lang_group = QActionGroup(sub_menu)
-        lang_group.setExclusive(True)
-        for lang_code, label in (("en", "English"), ("ro", "Romanian"), ("original", "Original Language")):
-            lang_action = QAction(label, sub_menu)
-            lang_action.setCheckable(True)
-            lang_action.setChecked(self.default_sub_lang == lang_code)
-            lang_action.triggered.connect(lambda checked, lc=lang_code: self._set_default_sub_lang(lc))
-            lang_group.addAction(lang_action)
-            sub_menu.addAction(lang_action)
-        menu.addAction("Load Subtitles File (.srt, .vtt, .json)...", self._load_subtitle_dialog)
-        menu.addAction("Toggle Subtitles", self._toggle_subtitles)
+        if self.active_sub_worker is not None:
+            sub_menu.addAction("Stop Generating  [S]", self._stop_subtitle_generation)
+            sub_menu.addSeparator()
+        sub_menu.addAction("Translate to English", lambda: self._generate_subtitles_for_current("en"))
+        sub_menu.addAction("Original Language", lambda: self._generate_subtitles_for_current("original"))
+        sub_menu.addAction("Translate to Another Language...", self._choose_language_and_generate)
+        sub_menu.addSeparator()
+        sub_menu.addAction("Load Subtitles File (.srt, .vtt, .json)...", self._load_subtitle_dialog)
+        sub_menu.addAction("Toggle Subtitles", self._toggle_subtitles)
         menu.addSeparator()
 
         menu.addAction("Cycle Aspect Ratio (Fill / Stretch / Fit) [A]", self._toggle_aspect_ratio)
@@ -1725,10 +2157,54 @@ class MainWindow(QMainWindow):
 
         menu.exec(event.globalPos())
 
-    def _load_current_clip(self, seek_pos: int = 0):
+    def _resume_key(self, path: str) -> str:
+        h = hashlib.sha256(os.path.abspath(path).lower().encode("utf-8")).hexdigest()
+        return f"resume/{h}"
+
+    def _save_resume_position(self):
+        if not (0 <= self.current_idx < len(self.clips)):
+            return
+        if self.pending_seek_pos > 0:
+            return
+        clip = self.clips[self.current_idx]
+        pos = self.player.position()
+        dur = self.player.duration()
+        if dur <= 0:
+            return
+        key = self._resume_key(clip.path)
+        if pos >= dur - 10000:
+            self.settings.remove(key)
+        elif pos > 5000:
+            self.settings.setValue(key, int(pos))
+
+    def _load_resume_position(self, path: str) -> int:
+        try:
+            return int(self.settings.value(self._resume_key(path), 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _ask_resume(self, resume_ms: int) -> bool:
+        box = QMessageBox(self)
+        box.setWindowTitle("Narsil")
+        box.setText(f"Resume from {self._format_ms(resume_ms)}?")
+        resume_btn = box.addButton("Resume", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Start Over", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(resume_btn)
+        box.exec()
+        return box.clickedButton() is resume_btn
+
+    def _load_current_clip(self, seek_pos: int = 0, use_resume: bool = False):
         if 0 <= self.current_idx < len(self.clips):
             clip = self.clips[self.current_idx]
+            if use_resume and seek_pos <= 0:
+                resume = self._load_resume_position(clip.path)
+                if resume > 0:
+                    if self._ask_resume(resume):
+                        seek_pos = resume
+                    else:
+                        self.settings.remove(self._resume_key(clip.path))
             self.pending_seek_pos = seek_pos
+            self._seek_retries = 0
             self.player.setSource(QUrl.fromLocalFile(clip.path))
             self.player.play()
             if seek_pos > 0:
@@ -1753,6 +2229,7 @@ class MainWindow(QMainWindow):
         try:
             if not self.clips or self.current_idx < 0:
                 return
+            self._save_resume_position()
             if self.current_idx + 1 < len(self.clips):
                 self.current_idx += 1
                 self._load_current_clip()
@@ -1775,11 +2252,14 @@ class MainWindow(QMainWindow):
         if self.player.mediaStatus() == QMediaPlayer.MediaStatus.EndOfMedia:
             self._advance_after_clip_end()
 
+    def _apply_pending_seek(self):
+        if self.pending_seek_pos > 0:
+            self._last_seek_try = time.monotonic()
+            self.player.setPosition(self.pending_seek_pos)
+
     def _on_media_status_changed(self, status):
         if status in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia):
-            if self.pending_seek_pos > 0:
-                self.player.setPosition(self.pending_seek_pos)
-                self.pending_seek_pos = 0
+            self._apply_pending_seek()
         elif status == QMediaPlayer.MediaStatus.EndOfMedia:
             self._advance_after_clip_end()
 
@@ -1861,11 +2341,21 @@ class MainWindow(QMainWindow):
                 self._sync_clip_timeline_cuts()
                 self._update_global_timeline()
 
-        if self.pending_seek_pos > 0:
-            self.player.setPosition(self.pending_seek_pos)
-            self.pending_seek_pos = 0
+        if duration > 0:
+            self._apply_pending_seek()
 
     def _on_position_changed(self, pos):
+        if self.pending_seek_pos > 0:
+            if abs(pos - self.pending_seek_pos) < 3000:
+                self.pending_seek_pos = 0
+            elif (self._seek_retries < 6
+                  and time.monotonic() - self._last_seek_try > 0.4
+                  and self.player.mediaStatus() in (
+                      QMediaPlayer.MediaStatus.LoadedMedia,
+                      QMediaPlayer.MediaStatus.BufferingMedia,
+                      QMediaPlayer.MediaStatus.BufferedMedia)):
+                self._seek_retries += 1
+                self._apply_pending_seek()
         if 0 <= self.current_idx < len(self.clips):
             clip = self.clips[self.current_idx]
             if clip.end_ms > 0 and pos >= clip.end_ms:
@@ -1880,6 +2370,11 @@ class MainWindow(QMainWindow):
                     break
             self.subtitle_overlay.set_text(current_sub_text)
             self._position_subtitle_overlay()
+
+            now = time.monotonic()
+            if now - self._last_resume_save > 5.0:
+                self._last_resume_save = now
+                self._save_resume_position()
 
         self._update_global_timeline()
 
@@ -1896,7 +2391,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Warning", "No video clips have been added.")
             return
 
-        out_path, _ = QFileDialog.getSaveFileName(self, "Export Final Video", "", "MP4 Video (*.mp4)")
+        default_path = str(Path.home() / "Desktop" / "export.mp4")
+        out_path, _ = QFileDialog.getSaveFileName(self, "Export Final Video", default_path, "MP4 Video (*.mp4)")
         if not out_path:
             return
 
