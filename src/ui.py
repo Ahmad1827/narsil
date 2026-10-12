@@ -30,6 +30,7 @@ from PyQt6.QtMultimediaWidgets import QVideoWidget
 
 from src.models import VideoClip
 from src.engine import VideoEngine
+from src.boost import create_boost
 
 import importlib.util
 import threading
@@ -1269,7 +1270,14 @@ class MainWindow(QMainWindow):
         self.player = QMediaPlayer()
         self.audio = QAudioOutput()
         self.player.setAudioOutput(self.audio)
-        self.audio.setVolume(1.0)
+        self.boost = create_boost()
+        self.max_volume = 300 if self.boost else 100
+        try:
+            saved_volume = int(self.settings.value("volume", 100))
+        except (TypeError, ValueError):
+            saved_volume = 100
+        self.volume_level = max(0, min(self.max_volume, saved_volume))
+        self._apply_volume()
 
         self._build_ui()
         self._setup_shortcuts()
@@ -1531,15 +1539,23 @@ class MainWindow(QMainWindow):
         self.subtitle_overlay.raise_()
         self.hud.raise_()
 
-    def _volume_up(self):
-        self.volume_level = min(201, self.volume_level + 5)
-        self.audio.setVolume(min(1.0, self.volume_level / 100.0))
+    def _apply_volume(self):
+        level = self.volume_level / 100.0
+        self.audio.setVolume(min(1.0, level))
+        if self.boost:
+            self.boost.set_gain(max(1.0, level))
+
+    def _set_volume(self, level: int):
+        self.volume_level = max(0, min(self.max_volume, level))
+        self._apply_volume()
+        self.settings.setValue("volume", self.volume_level)
         self._show_hud(f"Volume: {self.volume_level}%")
 
+    def _volume_up(self):
+        self._set_volume(self.volume_level + 5)
+
     def _volume_down(self):
-        self.volume_level = max(0, self.volume_level - 5)
-        self.audio.setVolume(min(1.0, self.volume_level / 100.0))
-        self._show_hud(f"Volume: {self.volume_level}%")
+        self._set_volume(self.volume_level - 5)
 
     def _show_hud(self, text: str, ms: int = 2500):
         self.hud.setText(text)
