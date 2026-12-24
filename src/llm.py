@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Callable, Iterator, Optional
 
 from src.downloads import fetch
-from src.store import cache_dir, log
+from src.store import cache_dir, log, models_dir
 
 VERSION = "b13683"
 _RELEASE = f"https://github.com/ggml-org/llama.cpp/releases/download/{VERSION}/"
@@ -34,7 +34,7 @@ SUPPORTED = sys.platform in _BUILDS
 
 
 def _folder() -> Path:
-    return cache_dir("models") / f"llama-{VERSION}"
+    return models_dir() / f"llama-{VERSION}"
 
 
 def program() -> Optional[Path]:
@@ -46,7 +46,7 @@ def install(on_progress: Callable[[float], None], cancelled: Callable[[], bool])
     if program():
         return
     name, size, sha = _BUILDS[sys.platform]
-    archive = fetch(_RELEASE + name, cache_dir("models") / name, size, sha, on_progress, cancelled)
+    archive = fetch(_RELEASE + name, models_dir() / name, size, sha, on_progress, cancelled)
     unpacked = _folder().with_name(_folder().name + ".new")
     shutil.rmtree(unpacked, ignore_errors=True)
     if name.endswith(".zip"):

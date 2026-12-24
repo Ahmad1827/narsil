@@ -14,7 +14,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from src import llm
 from src.downloads import fetch
-from src.store import cache_dir, log
+from src.store import log, models_dir
 
 HAS_ENGINE = llm.SUPPORTED
 
@@ -30,7 +30,7 @@ _NUMBERED = re.compile(r"^\s*(\d+)\s*[.)]\s*(.*)$")
 
 
 def model_path():
-    return cache_dir("models") / MODEL_FILE
+    return models_dir() / MODEL_FILE
 
 
 def is_ready() -> bool:

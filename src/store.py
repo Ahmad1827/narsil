@@ -26,6 +26,10 @@ def cache_dir(name: str) -> Path:
     return path
 
 
+def models_dir() -> Path:
+    return cache_dir("narsil/models")
+
+
 def settings():
     from PyQt6.QtCore import QSettings
     if _OVERRIDE:

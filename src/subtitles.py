@@ -26,7 +26,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 from src import translate
 from src.downloads import Cancelled, fetch
 from src.media import AudioReader, natural_key, open_media
-from src.store import cache_dir, file_key, log, read_json, write_json
+from src.store import cache_dir, file_key, log, models_dir, read_json, write_json
 
 HAS_WHISPER = importlib.util.find_spec("faster_whisper") is not None
 HAS_TRANSLATOR = importlib.util.find_spec("requests") is not None
@@ -500,7 +500,7 @@ def get_whisper_model(name: str = "base", on_status: Callable[[str], None] = lam
             from faster_whisper import WhisperModel
             options = dict(device="cpu", compute_type="int8", cpu_threads=min(8, max(4, (os.cpu_count() or 8) // 2)))
             if name == "turbo":
-                folder = cache_dir("models") / "whisper-large-v3-turbo"
+                folder = models_dir() / "whisper-large-v3-turbo"
                 for file, (size, sha) in _TURBO_FILES.items():
                     fetch(_TURBO + file, folder / file, size, sha, cancelled=cancelled, on_progress=lambda f:
                           on_status(f"Downloading the speech model (only once) {int(f * 100)}%"))
