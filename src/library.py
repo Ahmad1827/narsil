@@ -185,7 +185,7 @@ class Movie:
         bits = [str(self.year)] if self.year else []
         if self.kind == "series":
             if self.season:
-                bits.append(f"Season {self.season}")
+                bits.append(f"S{self.season}")
             bits.append(f"{len(self.files)} episodes")
         elif self.duration_ms:
             minutes = self.duration_ms // 60000
