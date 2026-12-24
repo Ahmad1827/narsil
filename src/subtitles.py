@@ -15,6 +15,7 @@ import time
 import traceback
 from bisect import bisect_left, bisect_right
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
@@ -22,6 +23,8 @@ import importlib.util
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
+from src import translate
+from src.downloads import Cancelled, fetch
 from src.media import AudioReader, natural_key, open_media
 from src.store import cache_dir, file_key, log, read_json, write_json
 
@@ -65,7 +68,10 @@ def lang_name(code: str) -> str:
 # --------------------------------------------------------------------------
 
 class SubtitleTrack:
-    """Cues kept in time order while they arrive in any order."""
+    """Cues kept in time order while they arrive in any order.
+
+    A cue marked "draft" is a quick first attempt; it goes as soon as a proper one covers its time.
+    """
 
     def __init__(self, cues: Iterable[Cue] = (), label: str = ""):
         self.label = label
@@ -81,7 +87,14 @@ class SubtitleTrack:
         self._starts = [c["start"] for c in self.cues]
 
     def add(self, cues: Iterable[Cue]):
+        cues = list(cues)
+        proper = [c for c in cues if not c.get("draft")]
+        if proper and any(c.get("draft") for c in self.cues):
+            start, end = min(c["start"] for c in proper), max(c["end"] for c in proper)
+            self.replace([c for c in self.cues if not (c.get("draft") and c["start"] < end and c["end"] > start)])
         for cue in cues:
+            if cue.get("draft") and any(c["start"] < cue["end"] and c["end"] > cue["start"] for c in self.cues):
+                continue
             i = bisect_right(self._starts, cue["start"])
             self._starts.insert(i, cue["start"])
             self.cues.insert(i, cue)
@@ -92,6 +105,15 @@ class SubtitleTrack:
         return "\n".join(live[-2:])
 
 
+def language_pair(code: str) -> Tuple[str, str]:
+    """('zh-CN', 'Chinese (Simplified)'): how the translation model wants a language named."""
+    return code, lang_name(code)
+
+
+def same_language(a: str, b: str) -> bool:
+    return a.split("-")[0] == b.split("-")[0]
+
+
 # --------------------------------------------------------------------------
 # Cache of finished subtitles
 # --------------------------------------------------------------------------
@@ -100,13 +122,16 @@ def _cache_path(video_path: str, lang: str) -> Path:
     return cache_dir("narsil_subs") / f"{file_key(video_path)}_{lang}.json"
 
 
-def load_cached_subtitles(video_path: str, lang: str = "original") -> List[Cue]:
+def load_cached_subtitles(video_path: str, lang: str = "original", quality: int = 0) -> List[Cue]:
+    """Finished subtitles for this film, unless they were made with lesser tools than `quality`."""
     data = read_json(_cache_path(video_path, lang), [])
-    return data if isinstance(data, list) else []
+    if isinstance(data, list):              # how versions before the on-computer translator saved them
+        return data if quality == 0 else []
+    return data.get("cues", []) if data.get("quality", 0) >= quality else []
 
 
-def save_cached_subtitles(video_path: str, cues: List[Cue], lang: str = "original"):
-    write_json(_cache_path(video_path, lang), cues)
+def save_cached_subtitles(video_path: str, cues: List[Cue], lang: str = "original", quality: int = 0):
+    write_json(_cache_path(video_path, lang), {"quality": quality, "cues": cues})
 
 
 # --------------------------------------------------------------------------
@@ -366,47 +391,78 @@ CUE_MAX_GAP_MS = 700      # a pause this long on its own starts a new cue
 _UNSPACED = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
 
 
+def _join_words(words: List[Dict[str, Any]]) -> str:
+    joined = "".join(w["word"] if w.get("glued") else " " + w["word"] for w in words).strip()
+    if _UNSPACED.search(joined):
+        return "".join(w["word"] for w in words)
+    return re.sub(r"\s{2,}", " ", re.sub(r"\s+([,.!?;:…])", r"\1", joined))
+
+
+# A line reads best when it breaks before one of these rather than after it.
+_BREAK_BEFORE = frozenset(
+    "and but or so because if when while that which who where what than as to for with in on at from of "
+    "et mais ou donc car si quand que qui où pour avec dans sur de".split())
+
+
+def _split_sentence(words: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
+    """Cut a sentence that is too long for one cue where a reader would pause, in even pieces."""
+    text = _join_words(words)
+    limit = CUE_MAX_CHARS // 2 if _UNSPACED.search(text) else CUE_MAX_CHARS
+    seconds = words[-1]["end"] - words[0]["start"]
+    if len(words) < 2 or (len(text) <= limit and seconds * 1000 <= CUE_MAX_DURATION_MS):
+        return [words]
+    sizes = [len(w["word"]) + 1 for w in words]
+    total, before = sum(sizes), 0
+    best, best_cost = None, None
+    for i in range(1, len(words)):
+        before += sizes[i - 1]
+        if words[i].get("glued") and not _UNSPACED.search(words[i]["word"]):
+            continue                                        # inside "pro-zac"
+        previous = words[i - 1]["word"]
+        cost = abs(2 * before - total) / total              # 0 in the middle, 1 at the ends
+        if previous[-1] in SENTENCE_END_CHARS:
+            cost -= 0.6
+        elif previous[-1] in ",;:，、—":
+            cost -= 0.45
+        elif words[i]["word"].lower() in _BREAK_BEFORE:
+            cost -= 0.2
+        cost -= min(0.4, max(0.0, words[i]["start"] - words[i - 1]["end"]))
+        if best is None or cost < best_cost:
+            best, best_cost = i, cost
+    if best is None:
+        return [words]
+    return _split_sentence(words[:best]) + _split_sentence(words[best:])
+
+
 def build_subtitle_cues(words: List[Dict[str, Any]]) -> List[Cue]:
-    """Re-chunk word-level timestamps into short, well-timed subtitle cues.
+    """Turn word timings into short, well-timed subtitle lines.
 
-    Whisper's raw segments can span many seconds of continuous speech, which
-    both dumps too much text on screen at once and shows text before it is
-    actually said. This rebuilds cues word-by-word so each cue's start/end
-    come from the words it actually contains, following modern subtitle
-    conventions (short lines, ~1-6s on screen, cut on pauses/punctuation).
+    Whisper's own segments can span many seconds, which puts too much text on
+    screen and shows it before it is said. Words are gathered into sentences
+    (ended by punctuation or a pause); short ones share a line, and long ones
+    are cut at a comma, a pause or before a linking word.
     """
-    cues: List[Cue] = []
+    sentences: List[List[Dict[str, Any]]] = []
     current: List[Dict[str, Any]] = []
-
-    def text_of(ws):
-        joined = " ".join(w["word"] for w in ws)
-        if _UNSPACED.search(joined):
-            return "".join(w["word"] for w in ws)
-        joined = re.sub(r"\s+([,.!?;:…])", r"\1", joined)
-        return re.sub(r"\s{2,}", " ", joined).strip()
-
-    def flush():
-        if current:
-            start_ms = int(current[0]["start"] * 1000)
-            end_ms = max(int(current[-1]["end"] * 1000), start_ms + CUE_MIN_DURATION_MS)
-            text = text_of(current)
-            if text:
-                cues.append({"start": start_ms, "end": end_ms, "text": text})
-            current.clear()
-
     for w in words:
         if current and (w["start"] - current[-1]["end"]) * 1000 > CUE_MAX_GAP_MS:
-            flush()
+            sentences.append(current)
+            current = []
         current.append(w)
-        text = text_of(current)
-        limit = CUE_MAX_CHARS // 2 if _UNSPACED.search(text) else CUE_MAX_CHARS
-        duration_ms = (w["end"] - current[0]["start"]) * 1000
-        if len(text) >= limit or duration_ms >= CUE_MAX_DURATION_MS:
-            flush()
-        elif text.endswith(SENTENCE_END_CHARS) and len(text) >= CUE_SOFT_MIN_CHARS:
-            flush()
-    flush()
+        if w["word"].endswith(SENTENCE_END_CHARS) and len(_join_words(current)) >= CUE_SOFT_MIN_CHARS:
+            sentences.append(current)
+            current = []
+    if current:
+        sentences.append(current)
 
+    cues: List[Cue] = []
+    for sentence in sentences:
+        for part in _split_sentence(sentence):
+            text = _join_words(part)
+            if text:
+                start = int(part[0]["start"] * 1000)
+                cues.append({"start": start, "end": max(int(part[-1]["end"] * 1000), start + CUE_MIN_DURATION_MS),
+                             "text": text})
     for a, b in zip(cues, cues[1:]):
         a["end"] = min(a["end"], b["start"])
     return cues
@@ -426,23 +482,37 @@ def drop_repeats(cues: List[Cue], keep: int = 2) -> List[Cue]:
 # Transcription
 # --------------------------------------------------------------------------
 
-WHISPER_MODELS = {"base": "Fast", "small": "Accurate"}
+WHISPER_MODELS = {"turbo": "Best", "base": "Fast"}
+_TURBO = "https://huggingface.co/Zoont/faster-whisper-large-v3-turbo-int8-ct2/resolve/main/"
+_TURBO_FILES = {        # name: (bytes, sha256); the big one last, so the folder is complete once it exists
+    "config.json": (2487, ""), "preprocessor_config.json": (340, ""), "tokenizer.json": (2710337, ""),
+    "vocabulary.json": (1119981, ""),
+    "model.bin": (814054531, "7482f978f9493b93b3d0bf68a148a1a62ca02547e8ee981358ff8ef2de8a9418"),
+}
 _whisper_lock = threading.Lock()
 _whisper: Dict[str, Any] = {}
 
 
-def get_whisper_model(name: str = "base", on_download: Callable[[], None] = lambda: None):
+def get_whisper_model(name: str = "base", on_status: Callable[[str], None] = lambda text: None,
+                      cancelled: Callable[[], bool] = lambda: False):
     with _whisper_lock:
         if name not in _whisper:
             from faster_whisper import WhisperModel
             options = dict(device="cpu", compute_type="int8", cpu_threads=min(8, max(4, (os.cpu_count() or 8) // 2)))
-            try:
-                # Skips a network round trip to the model hub on every start.
-                model = WhisperModel(name, local_files_only=True, **options)
-            except Exception:
-                on_download()
-                model = WhisperModel(name, **options)
-            _whisper.clear()
+            if name == "turbo":
+                folder = cache_dir("models") / "whisper-large-v3-turbo"
+                for file, (size, sha) in _TURBO_FILES.items():
+                    fetch(_TURBO + file, folder / file, size, sha, cancelled=cancelled, on_progress=lambda f:
+                          on_status(f"Downloading the speech model (only once) {int(f * 100)}%"))
+                on_status("Loading the speech model...")
+                model = WhisperModel(str(folder), **options)
+            else:
+                try:
+                    # Skips a network round trip to the model hub on every start.
+                    model = WhisperModel(name, local_files_only=True, **options)
+                except Exception:
+                    on_status("Downloading the speech model (only once)...")
+                    model = WhisperModel(name, **options)
             _whisper[name] = model
         return _whisper[name]
 
@@ -494,79 +564,156 @@ def quiet_cut(audio, rate: int, search: float) -> int:
 
 
 class Transcriber:
-    """Transcribes a film in windows, always working on the one the viewer needs next."""
+    """Transcribes a film in windows, always working on the one the viewer needs next.
+
+    The large model hears far better but needs several seconds before its first
+    line. So wherever the viewer lands, the small one puts up a draft at once
+    (and tells which language is spoken), and the large one replaces it.
+    """
 
     RATE = 16000
     FIRST_WINDOW = 24.0
     MAX_WINDOW = 240.0
+    LARGE_WINDOW = 60.0     # the large model gains nothing from more, and others wait for their turn
+    DRAFT_AHEAD = 90.0      # until the large model has got ahead of the viewer
 
     def __init__(self, path: str, translate: bool, model_name: str,
-                 playhead: Callable[[], float], cancelled: Callable[[], bool]):
+                 playhead: Callable[[], float], cancelled: Callable[[], bool],
+                 lead: float = 8.0, wait_for_turn: Callable[[], Any] = nullcontext):
+        """`lead`: how far past the viewer the large model starts, given that its lines take a while;
+        `wait_for_turn`: returns a context to hold while using the whole processor."""
         self.path, self.translate, self.model_name = path, translate, model_name
         self.playhead, self.cancelled = playhead, cancelled
-        self.language: Optional[str] = None
+        self.lead, self.wait_for_turn = lead, wait_for_turn
+        self.drafts = model_name != "base"
+        self.language: Optional[str] = None     # once certain
+        self.heard = "en"                       # in the latest window
         self._votes: Dict[str, int] = {}
 
-    def run(self, on_cues: Callable[[List[Cue]], None], on_status: Callable[[str], None]) -> List[Cue]:
-        on_status("Loading speech model...")
-        model = get_whisper_model(self.model_name, lambda: on_status("Downloading speech model (only once)..."))
+    def _pipeline(self, name: str, on_status: Callable[[str], None] = lambda text: None):
         from faster_whisper import BatchedInferencePipeline
-        pipeline = BatchedInferencePipeline(model=model)
+        return BatchedInferencePipeline(model=get_whisper_model(name, on_status, self.cancelled))
+
+    def run(self, on_cues: Callable[[List[Cue]], None], on_status: Callable[[str], None]) -> List[Cue]:
+        on_status("Loading the speech model...")
+        quick = self._pipeline("base", on_status)
+        careful = None if self.drafts else quick
         reader = AudioReader(self.path, self.RATE)
         try:
             total = (reader.container.duration or 0) / 1e6
             if total <= 0:
                 raise RuntimeError("Could not read the length of this video")
-            coverage = Coverage(total)
+            done, planned = Coverage(total), Coverage(total)    # planned: also what is left for the end
             everything: List[Cue] = []
             window, expected = self.FIRST_WINDOW, None
             on_status("Transcribing 0%")
             while not self.cancelled():
-                gap = coverage.next_gap(self.playhead() - 1.0)
+                gap = planned.next_gap(self.playhead() - 1.0)
                 if gap is None:
-                    break
+                    if planned.spans == done.spans:
+                        break
+                    planned.spans = list(done.spans)            # now the stretches that had only a draft
+                    continue
                 start, gap_end = gap
                 if expected is None or abs(start - expected) > 0.5:
                     window = self.FIRST_WINDOW      # the viewer jumped: get a line up quickly again
-                end = min(gap_end, start + window)
-                audio = reader.read(start, end)[0]
-                if end < gap_end and len(audio) >= (end - start - 0.1) * self.RATE:
-                    audio = audio[:quiet_cut(audio, self.RATE, min(8.0, (end - start) / 3))]
-                    end = start + len(audio) / self.RATE
-                if len(audio) > self.RATE // 4:
-                    cues = self._window(pipeline, audio, start, end)
+                    if self.drafts:
+                        self._draft_from(quick, reader, start, gap_end, on_cues)
+                        # What plays within the next seconds would come too late; do it at the very end.
+                        ahead = min(self.playhead() + self.lead, gap_end - 1.0)
+                        if ahead > start + 1:
+                            planned.add(start, ahead)
+                            start = ahead
+                        if careful is None:
+                            careful = self._pipeline(self.model_name, on_status)
+                    expected = start
+                with self.wait_for_turn():
                     if self.cancelled():
                         break
-                    if cues:
-                        everything += cues
-                        on_cues(cues)
-                coverage.add(start, end)
+                    if self._left(start, start + window):
+                        continue
+                    end = min(gap_end, start + window)
+                    audio = reader.read(start, end)[0]
+                    if end < gap_end and len(audio) >= (end - start - 0.1) * self.RATE:
+                        audio = audio[:quiet_cut(audio, self.RATE, min(8.0, (end - start) / 3))]
+                        end = start + len(audio) / self.RATE
+                    cues: List[Cue] = []
+                    if len(audio) > self.RATE // 4:
+                        language = self._listen_for_language(quick, audio) if self.drafts else self.language
+                        cues, end = self._window(careful, audio, start, end, language)
+                        if self.cancelled():
+                            break
+                if cues:
+                    everything += cues
+                    on_cues(cues)
+                done.add(start, end)
+                planned.add(start, end)
                 expected = end
-                window = min(window * 2, self.MAX_WINDOW)
-                on_status(f"Transcribing {min(99, int(coverage.fraction * 100))}%")
+                window = min(window * 2, self.LARGE_WINDOW if self.drafts else self.MAX_WINDOW)
+                on_status(f"Transcribing {min(99, int(done.fraction * 100))}%")
             return drop_repeats(sorted(everything, key=lambda c: c["start"]))
         finally:
             reader.close()
 
-    def _window(self, pipeline, audio, offset: float, end: float) -> List[Cue]:
-        task = "translate" if self.translate and self.language != "en" else "transcribe"
+    def _draft_from(self, quick, reader, start: float, gap_end: float, on_cues):
+        """A quick version of what comes next: a short piece at once, then a longer one."""
+        language = None
+        for end in (start + self.FIRST_WINDOW, start + self.DRAFT_AHEAD):
+            end = min(end, gap_end)
+            if end - start < 1 or self.cancelled():
+                break
+            audio = reader.read(start, end)[0]
+            language = self._listen_for_language(quick, audio) or language
+            self._draft(quick, audio, start, end, language, on_cues)
+            start = end
+
+    def _draft(self, quick, audio, start: float, end: float, language: Optional[str], on_cues):
+        cues, _ = self._window(quick, audio, start, end, language)
+        if cues and not self.cancelled():
+            on_cues([dict(c, draft=True) for c in cues])
+
+    def _listen_for_language(self, quick, audio) -> Optional[str]:
+        """What this stretch is spoken in; when it is hard to tell, what the film mostly is."""
+        language, sure, _ = quick.model.detect_language(audio[:30 * self.RATE], vad_filter=True)
+        if sure > 0.8:
+            self._votes[language] = self._votes.get(language, 0) + 1
+            return language
+        if self._votes:
+            return max(self._votes, key=self._votes.get)
+        return language if sure > 0.5 else None
+
+    def _left(self, start: float, end: float) -> bool:
+        """Has the viewer gone to a part this window has nothing to do with?"""
+        at = self.playhead()
+        return at > end + 5 or at < start - 90
+
+    def _window(self, pipeline, audio, offset: float, end: float, language: Optional[str]) -> Tuple[List[Cue], float]:
+        """The cues, and how far they reach: less than `end` if the viewer left meanwhile."""
+        task = "translate" if self.translate and language != "en" else "transcribe"
+        large = self.drafts and pipeline.model is _whisper.get(self.model_name)
         segments, info = pipeline.transcribe(
-            audio, task=task, language=self.language, beam_size=1, batch_size=8,
+            audio, task=task, language=language, beam_size=1, batch_size=2 if large else 8,
             word_timestamps=True, vad_filter=True)
-        words = []
+        self.heard = info.language
+        words, reached, stay = [], end, not self._left(offset, end)
         for s in segments:
             if self.cancelled():
-                return []
+                return [], end
+            if stay and self._left(offset, end):
+                reached = offset + s.start
+                break
             if s.compression_ratio > 2.6 or (s.no_speech_prob > 0.7 and s.avg_logprob < -1.0):
                 continue
-            for w in s.words or []:
+            for i, w in enumerate(s.words or []):
                 token = w.word.strip()
                 if token:
-                    words.append({"word": token, "start": offset + w.start, "end": min(end, offset + w.end)})
-        if self.language is None and len(words) >= 8:
+                    # Whisper gives "pro" + "-zac": only a leading space means a new word.
+                    words.append({"word": token, "glued": i > 0 and not w.word.startswith(" "),
+                                  "start": offset + w.start, "end": min(end, offset + w.end)})
+        if not self.drafts and self.language is None and len(words) >= 8:
             self._settle_language(info)
         words.sort(key=lambda w: w["start"])
-        return drop_repeats(build_subtitle_cues(words))
+        return drop_repeats(build_subtitle_cues(words)), reached
 
     def _settle_language(self, info):
         """Stop re-detecting once sure; opening credits or one foreign line must not decide alone."""
@@ -668,6 +815,9 @@ class Translator:
             self.results += done
         self.on_cues(done)
 
+    def abandon(self):
+        self.pool.shutdown(wait=False, cancel_futures=True)
+
     def finish(self) -> List[Cue]:
         self.pool.shutdown(wait=True)
         for job in self.jobs:
@@ -681,20 +831,24 @@ class Translator:
 # The background job
 # --------------------------------------------------------------------------
 
+TRANSLATORS = {"local": "On this computer (understands the conversation)", "google": "Google Translate (quick, online)"}
+
+
 class SubtitleWorker(QThread):
-    """Gets subtitles for one video in one language by the cheapest route available."""
+    """Gets subtitles for one video in one language by the cheapest good route available."""
 
     status_updated = pyqtSignal(str)
     cues_ready = pyqtSignal(list)
     done = pyqtSignal(list, str)        # cues, error message
 
     def __init__(self, video_path: str, target_lang: str = "en", playhead_ms: int = 0,
-                 model_name: str = "base", reuse_existing: bool = True):
+                 model_name: str = "turbo", reuse_existing: bool = True, translator: str = "local"):
         super().__init__()
         self.video_path = video_path
         self.target_lang = target_lang
         self.model_name = model_name
         self.reuse_existing = reuse_existing
+        self.translator = translator if translate.HAS_ENGINE else "google"
         self._playhead = playhead_ms / 1000.0
         self._cancel = False
 
@@ -706,6 +860,17 @@ class SubtitleWorker(QThread):
 
     def _cancelled(self) -> bool:
         return self._cancel
+
+    @property
+    def speech_quality(self) -> int:
+        return 2 if self.model_name == "turbo" else 1
+
+    @property
+    def quality(self) -> int:
+        """How good subtitles made with these settings are; better ones replace saved ones."""
+        return self.speech_quality + (4 if self.translator == "local" else 0)
+
+    TRANSLATION_LEAD = 20.0     # seconds of film that pass before the first proper lines are translated
 
     def _emit_cues(self, cues: List[Cue]):
         if cues and not self._cancel:
@@ -719,6 +884,8 @@ class SubtitleWorker(QThread):
                 return
             log(f"subtitles ({self.target_lang}): {len(cues)} lines in {time.monotonic() - t0:.1f}s")
             self.done.emit(cues, "")
+        except Cancelled:
+            pass
         except Exception as e:
             if not self._cancel:
                 traceback.print_exc()
@@ -727,7 +894,8 @@ class SubtitleWorker(QThread):
     def _produce(self) -> List[Cue]:
         lang = self.target_lang
         if self.reuse_existing:
-            cached = load_cached_subtitles(self.video_path, lang)
+            cached = load_cached_subtitles(self.video_path, lang,
+                                           self.speech_quality if lang == "original" else self.quality)
             if cached:
                 self._emit_cues(cached)
                 return cached
@@ -743,15 +911,27 @@ class SubtitleWorker(QThread):
                     return cues
         return self._from_audio()
 
+    def _make_translator(self, on_cues: Callable[[List[Cue]], None]):
+        if self.translator == "google":
+            if not HAS_TRANSLATOR:
+                raise RuntimeError("requests is not installed")
+            return Translator(self.target_lang, self._cancelled, on_cues)
+        if not translate.is_ready():
+            translate.download_model(
+                lambda f: self.status_updated.emit(f"Downloading the translation model (only once) {int(f * 100)}%"),
+                self._cancelled)
+        return translate.DialogueTranslator(
+            language_pair(self.target_lang), lambda: int(self._playhead * 1000), self._cancelled, on_cues)
+
     def _from_existing_text(self, sources: List[SubtitleSource]) -> List[Cue]:
-        """Translate text we already have, which takes seconds instead of minutes."""
-        if not HAS_TRANSLATOR:
-            return []
-        text = load_best(sources)[1]
+        """Translate text we already have, which saves listening to the whole film."""
+        source, text = load_best(sources)
+        spoken = source.lang if source else ""
         if not text:
-            text = load_cached_subtitles(self.video_path, "original") or load_cached_subtitles(self.video_path, "en")
+            text = load_cached_subtitles(self.video_path, "original", self.speech_quality)
         if not text or self._cancel:
             return []
+        spoken = spoken or guess_language(" ".join(c["text"] for c in text[:400])) or "en"
         name = lang_name(self.target_lang)
         done = 0
 
@@ -762,43 +942,72 @@ class SubtitleWorker(QThread):
             self.status_updated.emit(f"Translating to {name} {min(99, done * 100 // len(text))}%")
 
         self.status_updated.emit(f"Translating to {name} 0%")
-        translator = Translator(self.target_lang, self._cancelled, on_cues)
-        at = bisect_left([c["start"] for c in text], int(self._playhead * 1000) - 5000)
-        translator.submit(text[at:at + 8])      # a small batch first, so a line is up quickly
-        translator.submit(text[at + 8:])
-        translator.submit(text[:at])
-        try:
-            cues = translator.finish()
-        except RuntimeError as e:
-            if self.target_lang == "en" and HAS_WHISPER:
-                log(f"falling back to Whisper: {e}")
-                return []
-            raise
+        translator = self._make_translator(on_cues)
+        if self.translator == "google":
+            at = bisect_left([c["start"] for c in text], int(self._playhead * 1000) - 5000)
+            for part in (text[at:at + 8], text[at + 8:], text[:at]):    # a small batch first, for a quick line
+                translator.submit(part)
+        else:
+            translator.submit(text, language_pair(spoken))
+        cues = translator.finish()
         if not self._cancel:
-            save_cached_subtitles(self.video_path, cues, self.target_lang)
+            # Written subtitles beat any recognised speech, whichever speech model is chosen.
+            save_cached_subtitles(self.video_path, cues, self.target_lang, self.quality + (0 if source is None else 1))
         return cues
 
     def _from_audio(self) -> List[Cue]:
         if not HAS_WHISPER:
             raise RuntimeError("faster-whisper is not installed")
         lang = self.target_lang
-        needs_translation = lang not in ("en", "original")
-        if needs_translation and not HAS_TRANSLATOR:
-            raise RuntimeError("requests is not installed")
+        # Only the small speech model can translate to English by itself, and only roughly.
+        by_whisper = lang == "en" and self.translator == "google" and self.model_name == "base"
+        translator = None
+        understood: List[Cue] = []          # lines spoken in the wanted language already
+        # Side by side, the speech and the translation model slow each other to a crawl, so they take turns.
+        turns = lambda: translator.turn_for_others() if hasattr(translator, "turn_for_others") else nullcontext()
+        local = self.translator == "local" and lang != "original"
+        transcriber = Transcriber(self.video_path, translate=by_whisper, model_name=self.model_name,
+                                  playhead=lambda: self._playhead, cancelled=self._cancelled,
+                                  lead=self.TRANSLATION_LEAD if local else 8.0, wait_for_turn=turns)
 
-        translator = Translator(lang, self._cancelled, self._emit_cues) if needs_translation else None
-        transcriber = Transcriber(self.video_path, translate=lang == "en", model_name=self.model_name,
-                                  playhead=lambda: self._playhead, cancelled=self._cancelled)
-        cues = transcriber.run(translator.submit if translator else self._emit_cues, self.status_updated.emit)
+        def on_cues(cues: List[Cue]):
+            nonlocal translator
+            draft = bool(cues[0].get("draft"))
+            if lang == "original" or by_whisper or same_language(transcriber.heard, lang):
+                if not draft:
+                    understood.extend(cues)
+                self._emit_cues(cues)
+                return
+            if draft:
+                if self.translator == "google":
+                    return
+                # Only what will be on screen before the proper lines are ready is worth translating twice.
+                now = self._playhead * 1000
+                cues = [c for c in cues if c["end"] > now and c["start"] < now + (self.TRANSLATION_LEAD + 6) * 1000]
+                if not cues:
+                    return
+            if translator is None:
+                translator = self._make_translator(self._emit_cues)
+            if self.translator == "google":
+                translator.submit(cues)
+            else:
+                translator.submit(cues, language_pair(transcriber.heard))
+
+        try:
+            cues = transcriber.run(on_cues, self.status_updated.emit)
+        except BaseException:
+            if translator:
+                translator.abandon()
+            raise
         if self._cancel:
             if translator:
-                translator.pool.shutdown(wait=False, cancel_futures=True)
+                translator.abandon()
             return []
+        if not by_whisper:
+            save_cached_subtitles(self.video_path, cues, "original", self.speech_quality)
         if translator:
-            save_cached_subtitles(self.video_path, cues, "original")
-            self.status_updated.emit(f"Finishing {lang_name(lang)} translation...")
-            cues = translator.finish()
-        save_cached_subtitles(self.video_path, cues, lang)
-        if transcriber.language == "en" and lang in ("en", "original"):
-            save_cached_subtitles(self.video_path, cues, "original" if lang == "en" else "en")
+            self.status_updated.emit(f"Finishing the {lang_name(lang)} translation...")
+            cues = sorted(understood + translator.finish(), key=lambda c: c["start"])
+        if not self._cancel and lang != "original":
+            save_cached_subtitles(self.video_path, cues, lang, self.quality)
         return cues

@@ -46,6 +46,16 @@ class Track(unittest.TestCase):
         t.add([{"start": 1000, "end": 2000, "text": "a"}])
         self.assertEqual([t.text_at(ms) for ms in (0, 1500, 3000, 5500, 7000)], ["", "a", "", "b", ""])
 
+    def test_drafts_give_way_to_proper_lines(self):
+        t = S.SubtitleTrack()
+        t.add([{"start": 0, "end": 2000, "text": "bamous", "draft": True},
+               {"start": 9000, "end": 9900, "text": "later", "draft": True}])
+        self.assertEqual(t.text_at(500), "bamous")
+        t.add([{"start": 100, "end": 1900, "text": "vamoose"}])
+        self.assertEqual((t.text_at(500), t.text_at(9500), len(t)), ("vamoose", "later", 2))
+        t.add([{"start": 0, "end": 2000, "text": "too late", "draft": True}])
+        self.assertEqual(t.text_at(500), "vamoose")
+
     def test_overlapping_speakers_both_show(self):
         t = S.SubtitleTrack([{"start": 0, "end": 3000, "text": "a"}, {"start": 1000, "end": 2000, "text": "b"}])
         self.assertEqual(t.text_at(1500), "a\nb")
@@ -56,6 +66,19 @@ class Cues(unittest.TestCase):
         cues = S.build_subtitle_cues(words(("Hi", 0, .3), (",", .3, .4), ("you", .5, .8), ("Late", 3, 3.4)))
         self.assertEqual([c["text"] for c in cues], ["Hi, you", "Late"])
         self.assertEqual(cues[1]["start"], 3000)
+
+    def test_hyphenated_words_stay_whole(self):
+        w = words(("on", 0, .2), ("pro", .2, .4), ("-zac", .4, .6), ("now.", .6, .8))
+        w[2]["glued"] = True
+        self.assertEqual(S.build_subtitle_cues(w)[0]["text"], "on pro-zac now.")
+
+    def test_long_sentence_is_cut_where_a_reader_pauses(self):
+        text = ("And then he goes around town and tells everybody what a smart guy he is, "
+                "but nobody in this family ever believed a single word of it.").split()
+        cues = S.build_subtitle_cues(words(*[(t, i * .3, i * .3 + .28) for i, t in enumerate(text)]))
+        self.assertEqual(" ".join(c["text"] for c in cues), " ".join(text))
+        self.assertTrue(any(c["text"].endswith("he is,") for c in cues), [c["text"] for c in cues])
+        self.assertTrue(all(len(c["text"].split()) >= 3 for c in cues), [c["text"] for c in cues])
 
     def test_cues_never_overlap(self):
         cues = S.build_subtitle_cues(words(*[(f"w{i}.", i * .4, i * .4 + .3) for i in range(80)]))
