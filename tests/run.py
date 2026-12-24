@@ -23,8 +23,20 @@ def groups():
     return sorted(names)
 
 
+# A test that hangs says where, and ends. Leaving at once afterwards avoids Qt's occasional crash
+# on Linux while Python takes it apart, which says nothing about the test.
+START = """
+import faulthandler, os, sys, unittest
+faulthandler.enable()
+faulthandler.dump_traceback_later(40, exit=True)
+result = unittest.main(module=None, argv=["tests", sys.argv[1]], exit=False).result
+sys.stderr.flush()
+os._exit(not result.wasSuccessful())
+"""
+
+
 def run(name):
-    r = subprocess.run([sys.executable, "-m", "unittest", name], capture_output=True, text=True, timeout=90,
+    r = subprocess.run([sys.executable, "-c", START, name], capture_output=True, text=True, timeout=90,
                        encoding="utf-8", errors="replace")
     return name, r.returncode, r.stderr
 
@@ -37,5 +49,7 @@ if __name__ == "__main__":
             print("ok  " if code == 0 else "FAIL", name, "-", *last)
             if code:
                 failed += 1
-                print(err[err.find("======"):][:3000])
+                at = err.find("======")
+                # Passed, then crashed: the trace is all there is to go on.
+                print(f"exit code {code}\n" + (err[at:][:3000] if at >= 0 else err[-3000:]))
     sys.exit(bool(failed))

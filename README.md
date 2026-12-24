@@ -5,8 +5,9 @@ A video player that opens on a shelf of your movies and can subtitle any of them
 - **Library.** Reads uTorrent's list of downloads and shows each movie or series with its poster. Click to play.
   Titles are looked up on IMDb (and Apple's catalogue as a fallback) to find posters.
 - **Subtitles.** Uses what is already there first: a file beside the video, a track inside it, or an earlier result.
-  Otherwise it translates existing text (through Google Translate) or listens to the film with Whisper on this
-  computer, starting from where you are watching.
+  Otherwise it listens to the film with Whisper and translates the dialogue with TranslateGemma, starting from
+  where you are watching. Both run on this computer: nothing you watch is sent anywhere. The first time, it
+  downloads the two models (0.8 GB and 2.5 GB). Google Translate can be chosen instead in the subtitle menu.
 - **Joining.** Drop in several videos, or Ctrl+click posters, and they play as one film without gaps. Cut each clip
   with `I` and `O`, drag to reorder, and save the result as one file.
 
@@ -33,3 +34,10 @@ A video player that opens on a shelf of your movies and can subtitle any of them
 ## Tests
 
     python -m tests.run
+
+## Models
+
+Speech: [Whisper large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo) (MIT).
+Translation: [TranslateGemma 4B](https://huggingface.co/google/translategemma-4b-it), used under the
+[Gemma Terms of Use](https://ai.google.dev/gemma/terms). The models are downloaded by the app and are not part of this
+repository.

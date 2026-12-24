@@ -66,9 +66,12 @@ class MainWindow(QMainWindow):
         self.default_sub_lang = lang if lang in subs.LANG_DISPLAY_NAMES else "en"
         self.subs_on = self._setting("subs_on", True)
         self.auto_generate = self._setting("subs_auto_generate", False)
-        self.sub_model = self.settings.value("subs_model", "base")
+        self.sub_model = self.settings.value("subs_model", "turbo")
         if self.sub_model not in subs.WHISPER_MODELS:
-            self.sub_model = "base"
+            self.sub_model = "turbo"
+        self.sub_translator = self.settings.value("subs_translator", "local")
+        if self.sub_translator not in subs.TRANSLATORS:
+            self.sub_translator = "local"
 
         self.tracks: Dict[str, subs.SubtitleTrack] = {}     # by video path
         self.sources: Dict[str, List[subs.SubtitleSource]] = {}
@@ -680,7 +683,8 @@ class MainWindow(QMainWindow):
     def _start_worker(self, path: str, lang: str, playhead: int, regenerate: bool = False):
         self._stop_worker()
         track = subs.SubtitleTrack(label=subs.lang_name(lang))
-        w = subs.SubtitleWorker(path, lang, playhead, self.sub_model, reuse_existing=not regenerate)
+        w = subs.SubtitleWorker(path, lang, playhead, self.sub_model, reuse_existing=not regenerate,
+                                translator=self.sub_translator)
         w.status_updated.connect(lambda text: w is self.worker and self._sub_status(text))
         w.cues_ready.connect(lambda cues: w is self.worker and self._sub_cues(path, track, cues))
         w.done.connect(lambda cues, error: w is self.worker and self._sub_done(path, lang, track, cues, error))
@@ -791,8 +795,11 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         item(m, "Make subtitles automatically when there are none", self._toggle_auto, self.auto_generate)
         quality = m.addMenu("Speech recognition")
-        for name, label in (("base", "Fast"), ("small", "Accurate (3× slower, 480 MB download once)")):
+        for name, label in (("turbo", "Best"), ("base", "Fast (for slow computers, mishears more)")):
             item(quality, label, lambda name=name: self._set_model(name), self.sub_model == name)
+        translation = m.addMenu("Translation")
+        for name, label in subs.TRANSLATORS.items():
+            item(translation, label, lambda name=name: self._set_translator(name), self.sub_translator == name)
         size = m.addMenu("Text size")
         for scale, label in ((0.75, "Small"), (1.0, "Normal"), (1.3, "Large"), (1.6, "Very large")):
             item(size, label, lambda s=scale: self.subtitle_view.set_scale(s), abs(self.subtitle_view.scale - scale) < 0.01)
@@ -818,6 +825,10 @@ class MainWindow(QMainWindow):
     def _set_model(self, name: str):
         self.sub_model = name
         self.settings.setValue("subs_model", name)
+
+    def _set_translator(self, name: str):
+        self.sub_translator = name
+        self.settings.setValue("subs_translator", name)
 
     def _use_source(self, source: subs.SubtitleSource):
         clip = self.core.clip
