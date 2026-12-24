@@ -22,7 +22,7 @@ import importlib.util
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from src.media import natural_key, open_media
+from src.media import AudioReader, natural_key, open_media
 from src.store import cache_dir, file_key, log, read_json, write_json
 
 HAS_WHISPER = importlib.util.find_spec("faster_whisper") is not None
@@ -480,89 +480,23 @@ class Coverage:
         return None
 
 
-class AudioReader:
-    """Decodes any stretch of a file's audio to 16 kHz mono, cheaply when read in order."""
-
-    RATE = 16000
-
-    def __init__(self, path: str):
-        import numpy
-        self.np = numpy
-        self.container = open_media(path)
-        if not self.container.streams.audio:
-            self.container.close()
-            raise RuntimeError("This video has no sound to transcribe")
-        self.stream = self.container.streams.audio[0]
-        self.offset = max(0.0, (self.container.start_time or 0) / 1e6)
-        self._frames = None
-        self._buf = numpy.zeros(0, numpy.float32)
-        self._buf_start = 0.0
-
-    def close(self):
-        self.container.close()
-
-    def _seek(self, at: float):
-        import av
-        self.container.seek(int((max(0.0, at - 0.5) + self.offset) * 1e6), backward=True)
-        self._resampler = av.AudioResampler("s16", "mono", self.RATE)
-        self._frames = self.container.decode(self.stream)
-        self._buf = self.np.zeros(0, self.np.float32)
-        self._buf_start = at
-
-    def read(self, start: float, end: float):
-        """Samples for [start, end), shorter only at the end of the file."""
-        np = self.np
-        buf_end = self._buf_start + len(self._buf) / self.RATE
-        if self._frames is None or not self._buf_start - 0.001 <= start <= buf_end + 0.001:
-            self._seek(start)
-        chunks, have = [self._buf], len(self._buf)
-        need = int((end - self._buf_start) * self.RATE)
-        while have < need:
-            try:
-                frame = next(self._frames, None)
-            except Exception as e:      # damaged stretch in an old rip: skip over it
-                log(f"audio decode error near {start:.0f}s: {e}")
-                break
-            if frame is None:
-                break
-            t = frame.time - self.offset if frame.time is not None else self._buf_start + have / self.RATE
-            if t + frame.samples / frame.sample_rate <= self._buf_start:
-                continue
-            for part in self._resampler.resample(frame):
-                samples = part.to_ndarray()[0].astype(np.float32) / 32768.0
-                drift = int((t - self._buf_start) * self.RATE) - have
-                if drift < 0 and have == 0:
-                    samples = samples[-drift:]
-                elif drift > self.RATE // 5:       # a hole in the track must not pull later lines early
-                    pad = min(drift, 600 * self.RATE)
-                    chunks.append(np.zeros(pad, np.float32))
-                    have += pad
-                chunks.append(samples)
-                have += len(samples)
-                t += len(samples) / self.RATE
-        self._buf = np.concatenate(chunks)
-        lo = max(0, int((start - self._buf_start) * self.RATE))
-        out = self._buf[lo:max(lo, need)]
-        self._buf = self._buf[lo:]
-        self._buf_start = start
-        return out
-
-    def quiet_cut(self, audio, search: float) -> int:
-        """Sample index of the quietest spot in the last `search` seconds, so no word is split."""
-        np = self.np
-        step = self.RATE // 10
-        tail = audio[-int(search * self.RATE):]
-        frames = len(tail) // step
-        if frames < 5:
-            return len(audio)
-        power = (tail[:frames * step].reshape(frames, step) ** 2).mean(axis=1)
-        smooth = np.convolve(power, np.ones(3) / 3, mode="valid")
-        return len(audio) - len(tail) + (int(smooth.argmin()) + 1) * step + step // 2
+def quiet_cut(audio, rate: int, search: float) -> int:
+    """Sample index of the quietest spot in the last `search` seconds, so no word is split."""
+    import numpy as np
+    step = rate // 10
+    tail = audio[-int(search * rate):]
+    frames = len(tail) // step
+    if frames < 5:
+        return len(audio)
+    power = (tail[:frames * step].reshape(frames, step) ** 2).mean(axis=1)
+    smooth = np.convolve(power, np.ones(3) / 3, mode="valid")
+    return len(audio) - len(tail) + (int(smooth.argmin()) + 1) * step + step // 2
 
 
 class Transcriber:
     """Transcribes a film in windows, always working on the one the viewer needs next."""
 
+    RATE = 16000
     FIRST_WINDOW = 24.0
     MAX_WINDOW = 240.0
 
@@ -578,7 +512,7 @@ class Transcriber:
         model = get_whisper_model(self.model_name, lambda: on_status("Downloading speech model (only once)..."))
         from faster_whisper import BatchedInferencePipeline
         pipeline = BatchedInferencePipeline(model=model)
-        reader = AudioReader(self.path)
+        reader = AudioReader(self.path, self.RATE)
         try:
             total = (reader.container.duration or 0) / 1e6
             if total <= 0:
@@ -595,11 +529,11 @@ class Transcriber:
                 if expected is None or abs(start - expected) > 0.5:
                     window = self.FIRST_WINDOW      # the viewer jumped: get a line up quickly again
                 end = min(gap_end, start + window)
-                audio = reader.read(start, end)
-                if end < gap_end and len(audio) >= (end - start - 0.1) * reader.RATE:
-                    audio = audio[:reader.quiet_cut(audio, min(8.0, (end - start) / 3))]
-                    end = start + len(audio) / reader.RATE
-                if len(audio) > reader.RATE // 4:
+                audio = reader.read(start, end)[0]
+                if end < gap_end and len(audio) >= (end - start - 0.1) * self.RATE:
+                    audio = audio[:quiet_cut(audio, self.RATE, min(8.0, (end - start) / 3))]
+                    end = start + len(audio) / self.RATE
+                if len(audio) > self.RATE // 4:
                     cues = self._window(pipeline, audio, start, end)
                     if self.cancelled():
                         break

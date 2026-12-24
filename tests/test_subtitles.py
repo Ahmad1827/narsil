@@ -148,8 +148,8 @@ class Batching(unittest.TestCase):
 class Audio(unittest.TestCase):
     def test_reads_line_up_and_continue(self):
         video = make_video(Path(tempfile.mkdtemp()) / "a.mp4", 6)
-        r = S.AudioReader(video)
-        first, second, again = r.read(0, 2), r.read(2, 4), r.read(1, 2)
+        r = S.AudioReader(video, 16000)
+        first, second, again = r.read(0, 2)[0], r.read(2, 4)[0], r.read(1, 2)[0]
         r.close()
         self.assertEqual((len(first), len(second), len(again)), (32000, 32000, 16000))
         corr = float((again * first[16000:]).sum() / ((again ** 2).sum() * (first[16000:] ** 2).sum()) ** .5)
@@ -158,7 +158,7 @@ class Audio(unittest.TestCase):
     def test_silent_video_is_reported(self):
         video = make_video(Path(tempfile.mkdtemp()) / "a.mp4", 1, audio=False)
         with self.assertRaisesRegex(RuntimeError, "no sound"):
-            S.AudioReader(video)
+            S.AudioReader(video, 16000)
 
 
 if __name__ == "__main__":

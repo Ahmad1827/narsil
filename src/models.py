@@ -10,6 +10,7 @@ class VideoClip:
         self.start_ms = 0
         self.end_ms = 0
         self.duration_ms = 0
+        self.audio_track = 0
 
     def set_duration(self, duration_ms: int):
         """Learn the real length without disturbing a cut the user already made."""
