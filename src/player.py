@@ -73,6 +73,24 @@ class Deck(QObject):
         self._seek_to = 0
         self._tries = 0
         self._last_try = 0.0
+        self._tap = None
+
+    def send_sound_to(self, amplifier):
+        """Hand the decoded sound to an amplifier as well, or stop doing so with None."""
+        if (amplifier is not None) == (self._tap is not None):
+            return
+        if amplifier is not None:
+            from PyQt6.QtMultimedia import QAudioBufferOutput
+            from src.boost import BufferBoost
+            amplifier.device = self.audio.device()
+            self._tap = QAudioBufferOutput(BufferBoost.buffer_format(self.audio.device()), self)
+            self._tap.audioBufferReceived.connect(amplifier.receive)
+            self.player.setAudioBufferOutput(self._tap)
+        else:
+            self.player.setAudioBufferOutput(None)
+            self._tap.audioBufferReceived.disconnect()
+            self._tap.deleteLater()
+            self._tap = None
 
     def open(self, clip: VideoClip, position: int, play: bool):
         url = QUrl.fromLocalFile(clip.path)
@@ -257,8 +275,10 @@ class PlayerCore(QObject):
         else:
             self.deck.open(clip, position, play)
             self.view.setCurrentWidget(self.deck.surface)
+        if self.boost:
+            self.boost.new_clip()
         self._apply_sound()
-        self.deck.player.setPlaybackRate(self.rate)
+        self.set_rate(self.rate)
         self.clip_changed.emit()
         self.tracks_changed.emit()
         self.position_changed.emit(position)
@@ -360,15 +380,24 @@ class PlayerCore(QObject):
 
     def _apply_sound(self):
         level = self.volume / 100.0
+        amplified = bool(self.boost) and self.boost.takes_over(0.0 if self.muted else level)
         for d in self.decks:
-            d.audio.setVolume(min(1.0, level))
+            d.audio.setVolume(0.0 if amplified else min(1.0, level))
             d.audio.setMuted(self.muted)
-        if self.boost:
-            self.boost.set_gain(max(1.0, level))
+            d.send_sound_to(self.boost.amplifier if amplified and d is self.deck else None)
 
     def set_rate(self, rate: float):
         self.rate = max(0.25, min(3.0, rate))
         self.deck.player.setPlaybackRate(self.rate)
+        if self.boost and hasattr(self.boost, "amplifier"):
+            self.boost.amplifier.speed = self.rate
+
+    def shutdown(self):
+        self.clear()
+        for d in self.decks:
+            d.send_sound_to(None)
+        if self.boost:
+            self.boost.close()
 
     def set_aspect_mode(self, mode):
         for d in self.decks:

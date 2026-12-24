@@ -10,6 +10,8 @@ A video player that opens on a shelf of your movies and can subtitle any of them
 - **Joining.** Drop in several videos, or Ctrl+click posters, and they play as one film without gaps. Cut each clip
   with `I` and `O`, drag to reorder, and save the result as one file.
 
+- **Volume up to 300%.** Quiet films get louder without the loud scenes crackling.
+
 ## Install on Windows
 
     py -m pip install -r requirements.txt

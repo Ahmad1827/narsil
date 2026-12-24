@@ -7,7 +7,7 @@ from pathlib import Path
 
 from tests.util import make_video
 from PyQt6.QtCore import QMimeData, QPoint, QPointF, Qt, QUrl
-from PyQt6.QtGui import QDropEvent
+from PyQt6.QtGui import QDropEvent, QShortcut
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
@@ -225,6 +225,18 @@ class App(unittest.TestCase):
         self.assertEqual(self.w.core.index, 1)
         QTest.keyClick(page, Qt.Key.Key_Backspace)
         self.assertIs(self.w.pages.currentWidget(), self.w.library)
+
+    def test_m_only_mutes_and_only_once_per_press(self):
+        self.w.open_files([self.film("A", 5)])
+        wait_for(self.playing)
+        before = (self.w.geometry(), self.w.windowState(), self.w.core.volume, self.w.core.is_playing())
+        muted = self.w.core.muted
+        QTest.keyClick(self.w.player_page, Qt.Key.Key_M)
+        self.assertNotEqual(self.w.core.muted, muted)
+        self.assertEqual((self.w.geometry(), self.w.windowState(), self.w.core.volume, self.w.core.is_playing()), before)
+        keys = {s.key().toString(): s.autoRepeat() for s in self.w.findChildren(QShortcut)}
+        self.assertFalse(keys["M"] or keys["Space"] or keys["F"])
+        self.assertTrue(keys["Up"] and keys["Left"])
 
     def test_empty_library_explains_itself(self):
         self.w.library.set_movies([])

@@ -276,6 +276,10 @@ class MainWindow(QMainWindow):
         # Window-wide, because clicking the picture can move the focus into the native video
         # window. On the library these keys belong to the search box and the grid.
         player_keys = [QShortcut(QKeySequence(keys), self, slot) for keys, slot in playing.items()]
+        repeating = {QKeySequence(k) for k in ("Left", "Right", "Ctrl+Left", "Ctrl+Right", "Up", "Down", "G", "H")}
+        for s in player_keys:
+            # Holding M must not mute, unmute and mute again; only seeking and the like may repeat.
+            s.setAutoRepeat(s.key() in repeating)
 
         def switch(*_):
             for s in player_keys:
@@ -999,7 +1003,7 @@ class MainWindow(QMainWindow):
             w.wait(8000)
         self.playlist.shutdown()
         self._background.waitForDone(3000)
-        self.core.clear()
+        self.core.shutdown()
         for w in (self.subtitle_view, self.hud, self.fs_controls):
             w.close()
         super().closeEvent(e)
